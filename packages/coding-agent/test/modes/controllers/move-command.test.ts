@@ -39,6 +39,7 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 				await teardown();
 			}),
 			sendCustomMessage,
+			enterSessionIdentityOperation: async () => ({ [Symbol.dispose]() {} }),
 		},
 		sessionManager: {
 			getCwd: () => state.cwd,

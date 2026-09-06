@@ -65,6 +65,7 @@ function createCwdContext(sourceDir: string, options: { streaming?: boolean; sho
 				state.cwd = cwd;
 				state.artifactCwd = cwd;
 			}),
+			enterSessionIdentityOperation: async () => ({ [Symbol.dispose]() {} }),
 		},
 		sessionManager: {
 			getCwd: () => state.cwd,

@@ -123,6 +123,7 @@ import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
+import { type LiveSessionRegistrationHandle, startLiveSessionRegistration } from "./session/live-attach";
 import {
 	findSessionContinuation,
 	type PickerListing,
@@ -875,40 +876,76 @@ async function runInteractiveMode(
 			mode.showError(unknownErrorMessage(error));
 		}
 	};
-	if (startupGoal !== undefined) await reportErrors(() => mode.startGoalAtStartup(startupGoal));
-	if (startupRestore) {
-		await reportErrors(async () => {
-			const { turn, subagents } = await startupRestore();
-			const agents = subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`;
-			mode.showStatus(
-				turn && subagents.length > 0
-					? `Restored: going on with the interrupted turn and ${agents}.`
-					: turn
-						? "Restored: going on with the interrupted turn."
-						: subagents.length > 0
-							? `Restored: ${agents} going on with their interrupted turns.`
-							: "Restored: nothing was left unfinished.",
-			);
-		});
-	}
-	// `steer` queues a CLI message into a turn the user may have already started instead of AgentBusyError.
-	const cliPromptHost = { skillCommands: mode.skillCommands, session };
-	if (initialMessage !== undefined) {
-		await reportErrors(() =>
-			submitCliPrompt(cliPromptHost, initialMessage, {
-				images: initialImages,
-				streamingBehavior: "steer",
-				commandStart: initialCommandStart,
-			}),
-		);
-	}
-	for (const message of initialMessages) {
-		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
-	}
-	mode.settleStartupRun();
+	let liveSessionRegistration: LiveSessionRegistrationHandle | undefined;
+	try {
+		if (startupGoal !== undefined) await reportErrors(() => mode.startGoalAtStartup(startupGoal));
+		if (startupRestore) {
+			await reportErrors(async () => {
+				const { turn, subagents } = await startupRestore();
+				const agents = subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`;
+				mode.showStatus(
+					turn && subagents.length > 0
+						? `Restored: going on with the interrupted turn and ${agents}.`
+						: turn
+							? "Restored: going on with the interrupted turn."
+							: subagents.length > 0
+								? `Restored: ${agents} going on with their interrupted turns.`
+								: "Restored: nothing was left unfinished.",
+				);
+			});
+		}
 
-	while (true) {
-		await submitInteractiveInput(mode, session, await mode.getUserInput());
+		// A fresh prompt's promise spans its full model turn, while a prompt sent
+		// during streaming resolves as soon as it enters the steer queue. Observe
+		// the fresh prompt's message so every startup input can cross that same
+		// admission boundary without waiting for the active turn to settle.
+		// `steer` queues a CLI message into a turn the user may have already started instead of AgentBusyError.
+		const cliPromptHost = { skillCommands: mode.skillCommands, session };
+		const pendingStartupTurns: Promise<void>[] = [];
+		const admitStartupPrompt = async (submit: () => Promise<unknown>): Promise<void> => {
+			const admitted = Promise.withResolvers<void>();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "message_start" && (event.message.role === "user" || event.message.role === "custom")) {
+					admitted.resolve();
+				}
+			});
+			const completion = reportErrors(submit);
+			pendingStartupTurns.push(completion);
+			try {
+				await Promise.race([admitted.promise, completion]);
+			} finally {
+				unsubscribe();
+			}
+		};
+		if (initialMessage !== undefined) {
+			await admitStartupPrompt(() =>
+				submitCliPrompt(cliPromptHost, initialMessage, {
+					images: initialImages,
+					streamingBehavior: "steer",
+					commandStart: initialCommandStart,
+				}),
+			);
+		}
+		for (const message of initialMessages) {
+			await admitStartupPrompt(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
+		}
+
+		// Startup admission boundary: join and every supplied prompt are now
+		// handled locally, active, or queued in original CLI order.
+		liveSessionRegistration = await startLiveSessionRegistration(session).catch(error => {
+			mode.showWarning(`Live session attach unavailable: ${String(error)}`);
+			return undefined;
+		});
+		await Promise.all(pendingStartupTurns);
+		mode.settleStartupRun();
+
+		while (true) {
+			await submitInteractiveInput(mode, session, await mode.getUserInput());
+		}
+	} finally {
+		await liveSessionRegistration
+			?.close()
+			.catch(error => logger.warn("Live session attach cleanup failed", { error: String(error) }));
 	}
 }
 

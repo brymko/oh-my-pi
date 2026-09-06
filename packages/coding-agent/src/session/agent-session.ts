@@ -1731,6 +1731,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.requestIdleFlush();
 		},
 	};
+	#sessionIdentityOperationTail: Promise<void> = Promise.resolve();
+	/** Reserved session/workspace identity transitions. Callers reserve before
+	 *  their first asynchronous pre-transition step and release only after final
+	 *  destination or rollback reconciliation. A live-attach delivery checks
+	 *  this synchronously and rejects instead of waiting: waiting past the
+	 *  registry timeout could execute an editor retry twice. Concurrent deliveries
+	 *  share the chain below without incrementing this, so they serialize and
+	 *  both succeed. */
+	#sessionIdentityTransitionDepth = 0;
 	#promptSequence = 0;
 	#skippedPostTurnSpeculationCompletion: Promise<void> | undefined;
 	#inFlightSettledCallbacks: Array<() => void | Promise<void>> = [];
@@ -7574,14 +7583,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#sessionTransitionDepth > 0 || this.#queuedSessionTransitions > 0;
 	}
 
-	/**
-	 * Wait until all active and requested session/transcript transitions have settled, including
-	 * rollback and the transitions they started.
-	 */
+	/** Serialize identity operations; transition callers own the complete reservation boundary. */
+	async enterSessionIdentityOperation(
+		kind: "transition" | "delivery" = "transition",
+	): Promise<{ [Symbol.dispose](): void }> {
+		if (kind === "transition") this.#sessionIdentityTransitionDepth++;
+		const previous = this.#sessionIdentityOperationTail;
+		const release = Promise.withResolvers<void>();
+		this.#sessionIdentityOperationTail = previous.then(() => release.promise);
+		await previous;
+
+		let active = true;
+		return {
+			[Symbol.dispose]: () => {
+				if (!active) return;
+				active = false;
+				if (kind === "transition") this.#sessionIdentityTransitionDepth--;
+				release.resolve();
+			},
+		};
+	}
+
+	/** Wait until all active and requested session/transcript transitions and identity operations settle. */
 	async waitForSessionTransition(): Promise<void> {
 		while (this.#sessionTransitionSettled || this.#queuedSessionTransitions > 0) {
 			await (this.#sessionTransitionSettled ?? this.#sessionTransitionRoot.childTail);
 		}
+		await this.#sessionIdentityOperationTail;
 	}
 
 	#beginSessionTransition(): Disposable {
@@ -11880,7 +11908,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #queueUserMessage(
 		text: string,
 		images: ImageContent[] | undefined,
-		mode: "steer" | "followUp" | "aside",
+		mode: "steer" | "followUp" | "aside" | "nonInterrupting",
 		options?: {
 			timestamp?: number;
 			attribution?: MessageAttribution;
@@ -11929,10 +11957,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const raw = options?.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
 		const preprocessed = options?.preprocessed;
-		// Captured before any await below so the aside branch can detect a
+		// Captured before any await below so queued branches can detect a
 		// newSession()/switchSession() that completed while image normalization
-		// was in flight and drop a record that would otherwise land in a
-		// different session's queue.
+		// was in flight: aside delivery drops the stale record, while
+		// acknowledged noninterrupting delivery rejects it.
 		const sessionGeneration = this.#sessionGeneration;
 		const input =
 			options?.preparedInput ??
@@ -11940,7 +11968,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const richText = input.richText;
 		const notice =
 			!options?.preparedInput && attribution === "user"
-				? this.#takeQueuedSessionAgentNotice(input.model, mode)
+				? this.#takeQueuedSessionAgentNotice(
+						input.model,
+						mode === "nonInterrupting" ? (this.isStreaming ? "followUp" : "steer") : mode,
+					)
 				: undefined;
 		const prependMessages = options?.prependMessages ?? (notice ? [notice] : []);
 		// A queued user message (RPC/SDK/collab steer or follow-up, or a typed message
@@ -12006,10 +12037,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resumeStrandedIrcAsides();
 			return true;
 		}
+		if (mode === "nonInterrupting") {
+			if (this.#isDisposed) throw new Error("Session disposed before message delivery");
+			if ((await this.#sessionGenerationChanged(sessionGeneration)) || !this.#unsubscribeAgent) {
+				throw new Error("Session changed before message delivery");
+			}
+			if (this.#isDisposed) throw new Error("Session disposed before message delivery");
+		}
+		const queueMode = mode === "nonInterrupting" ? (this.isStreaming ? "followUp" : "steer") : mode;
 		// The session-agent notice rides in prependMessages (from prompt() or
 		// #expandQueuedMentions), so it arrives alongside the user message in the same turn (#14093).
 		const queued = this.#pushQueuedUserMessage(
-			mode,
+			queueMode,
 			[...prependMessages, ...attachmentSourceNotices],
 			content,
 			attribution,
@@ -12922,6 +12961,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		}
 		return false;
+	}
+	/** Queue a user message only while the expected live session identity remains stable. */
+	async queueNonInterruptingUserMessage(
+		content: string,
+		expectedSessionId: string,
+		expectedCwd: string,
+	): Promise<void> {
+		// Never wait out an in-flight identity transition (see
+		// #sessionIdentityTransitionDepth): a transition holding the chain past
+		// the registry's delivery timeout would let this queue the message after
+		// the registry already reported failure, executing an editor retry twice.
+		// The check and the enter() below run synchronously with no await
+		// between them, so no transition can slip in unobserved. Concurrent
+		// deliveries enter as "delivery" and share the chain without tripping
+		// this guard, so overlapping editor messages serialize and both succeed.
+		if (this.#sessionIdentityTransitionDepth > 0) {
+			throw new Error("Session changed before message delivery");
+		}
+		using _sessionIdentity = await this.enterSessionIdentityOperation("delivery");
+		if (this.#isDisposed) throw new Error("Session disposed before message delivery");
+		if (
+			!this.#unsubscribeAgent ||
+			this.sessionManager.getSessionId() !== expectedSessionId ||
+			path.resolve(this.sessionManager.getCwd()) !== path.resolve(expectedCwd)
+		) {
+			throw new Error("Session changed before message delivery");
+		}
+		await this.#queueUserMessage(content, undefined, "nonInterrupting");
 	}
 
 	/**
@@ -14280,6 +14347,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
+		using _sessionIdentity = await this.enterSessionIdentityOperation();
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
@@ -14467,6 +14535,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("fork the session");
+		using _sessionIdentity = await this.enterSessionIdentityOperation();
+
 		const requireIdleFor = entryId !== undefined || options?.requireIdle ? "fork the session" : undefined;
 		if (entryId !== undefined) {
 			const target = this.sessionManager.getEntry(entryId);
@@ -16226,6 +16296,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
+		using _sessionIdentity = await this.enterSessionIdentityOperation();
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
@@ -16562,105 +16633,112 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#finishBashTransition(bashTransition, true);
 			return true;
 		} catch (error) {
-			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
-			// only while the file the rollback returns to still holds the outgoing session.
-			if (claimTaken) {
-				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
-			}
-			this.sessionManager.restoreState(previousSessionState);
-			uiTeardown?.rollback();
-			this.#secrets.restore(previousObfuscator);
-			this.#restoreSamplingOverrides();
-			this.#freshProviderSessionId = previousFreshProviderSessionId;
-			this.#syncAgentSessionId(previousSessionState.sessionId, false);
-			this.#memory.rekeyForCurrentSessionId();
-			this.agent.setTools(previousTools);
-			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
-			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
-			this.agent.setSystemPrompt(previousSystemPrompt);
-			this.agent.replaceMessages(previousAgentMessages);
-			this.agent.replaceQueues(
-				this.#releaseHeldQueuedMessages(previousSteeringMessages),
-				this.#releaseHeldQueuedMessages(previousFollowUpMessages),
-			);
-			this.#irc.restorePending(previousIrcPending);
-			this.#sessionGeneration = previousSessionGeneration;
-			generationSettled.resolve();
-			this.#sessionGenerationSettled = previousSessionGenerationSettled;
-			this.#pendingNextTurnMessages = previousPendingNextTurnMessages;
-			this.#scheduledHiddenNextTurnGeneration = previousScheduledHiddenNextTurnGeneration;
-			this.#queuedMessageDrainBlocked = previousQueuedMessageDrainBlocked;
-			this.#usagePreflightReadyForNextModelCall = previousUsagePreflightReadyForNextModelCall;
-			this.#usagePreflightReadyModel = previousUsagePreflightReadyModel;
-			this.#inheritedProviderPromptCacheKey = previousInheritedProviderPromptCacheKey;
-			if (previousTaskSiblingCandidate !== undefined) {
-				this.sessionManager.setTaskSiblingCandidate(previousTaskSiblingCandidate);
-			}
-			this.#checkpointState = previousCheckpointState;
-			this.#pendingRewindReport = previousPendingRewindReport;
-			this.#lastCompletedRewind = previousLastCompletedRewind;
-			this.#rewoundToolResultIds = previousRewoundToolResultIds;
-			// The try block may have already reached #setModelWithProviderSessionReset
-			// for the target session's model, which emits `model_changed` for it.
-			// Restoring here bypasses that method (it also resets provider-session
-			// state we're already unwinding above), so if the rollback actually
-			// changes the model back, emit the corrective event ourselves —
-			// otherwise ACP/RPC/TUI keep advertising the never-committed target.
-			// Deferred until after restoreThinkingSnapshot below: #emit's listeners
-			// (ACP's #handleLifetimeEvent -> #pushConfigOptionUpdate) read
-			// session state synchronously before their first await, so emitting
-			// here — before the target session's thinking level is unwound —
-			// would push a { previousModel, target-session-thinking } config that
-			// was never a real session state.
-			let modelRolledBack = false;
-			if (previousModel) {
-				const rolledBackModel = this.model;
-				this.agent.setModel(previousModel);
-				modelRolledBack = !routedModelsAreEqual(rolledBackModel, previousModel);
-			}
-			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
-			this.#models.restoreServiceTiers(previousServiceTierByFamily);
-			if (modelRolledBack) {
-				this.#emit({ type: "model_changed" });
-			}
-			this.#todo.syncFromBranch();
-			this.#scheduledPrompts.reload();
-			this.#syncBranchRegistries();
-			this.#advisors.resetAllRuntimes();
-			this.#advisors.reattachRecorderFeeds();
-			this.#reconnectToAgent();
 			try {
-				await this.#sessionSwitchReconciler?.();
-			} catch (reconcileError) {
-				logger.warn("Failed to reconcile session mode after switch rollback", {
-					targetSessionFile: sessionPath,
-					error: String(reconcileError),
-				});
-			}
-			if (cwdChangeTarget && error !== SESSION_CWD_CHANGE_REJECTED && options?.onCwdChange) {
-				let rollbackFailure: string | undefined;
+				// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
+				// only while the file the rollback returns to still holds the outgoing session.
+				if (claimTaken) {
+					this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
+				}
+				this.sessionManager.restoreState(previousSessionState);
+				uiTeardown?.rollback();
+				this.#secrets.restore(previousObfuscator);
+				this.#restoreSamplingOverrides();
+				this.#freshProviderSessionId = previousFreshProviderSessionId;
+				this.#syncAgentSessionId(previousSessionState.sessionId, false);
+				this.#memory.rekeyForCurrentSessionId();
+				this.agent.setTools(previousTools);
+				this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
+				this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
+				this.agent.setSystemPrompt(previousSystemPrompt);
+				this.agent.replaceMessages(previousAgentMessages);
+				this.agent.replaceQueues(
+					this.#releaseHeldQueuedMessages(previousSteeringMessages),
+					this.#releaseHeldQueuedMessages(previousFollowUpMessages),
+				);
+				this.#irc.restorePending(previousIrcPending);
+				this.#sessionGeneration = previousSessionGeneration;
+				this.#pendingNextTurnMessages = previousPendingNextTurnMessages;
+				this.#scheduledHiddenNextTurnGeneration = previousScheduledHiddenNextTurnGeneration;
+				this.#queuedMessageDrainBlocked = previousQueuedMessageDrainBlocked;
+				this.#usagePreflightReadyForNextModelCall = previousUsagePreflightReadyForNextModelCall;
+				this.#usagePreflightReadyModel = previousUsagePreflightReadyModel;
+				this.#inheritedProviderPromptCacheKey = previousInheritedProviderPromptCacheKey;
+				if (previousTaskSiblingCandidate !== undefined) {
+					this.sessionManager.setTaskSiblingCandidate(previousTaskSiblingCandidate);
+				}
+				this.#checkpointState = previousCheckpointState;
+				this.#pendingRewindReport = previousPendingRewindReport;
+				this.#lastCompletedRewind = previousLastCompletedRewind;
+				this.#rewoundToolResultIds = previousRewoundToolResultIds;
+				// The try block may have already reached #setModelWithProviderSessionReset
+				// for the target session's model, which emits `model_changed` for it.
+				// Restoring here bypasses that method (it also resets provider-session
+				// state we're already unwinding above), so if the rollback actually
+				// changes the model back, emit the corrective event ourselves —
+				// otherwise ACP/RPC/TUI keep advertising the never-committed target.
+				// Deferred until after restoreThinkingSnapshot below: #emit's listeners
+				// (ACP's #handleLifetimeEvent -> #pushConfigOptionUpdate) read
+				// session state synchronously before their first await, so emitting
+				// here — before the target session's thinking level is unwound —
+				// would push a { previousModel, target-session-thinking } config that
+				// was never a real session state.
+				let modelRolledBack = false;
+				if (previousModel) {
+					const rolledBackModel = this.model;
+					this.agent.setModel(previousModel);
+					modelRolledBack = !routedModelsAreEqual(rolledBackModel, previousModel);
+				}
+				this.#models.restoreThinkingSnapshot(
+					previousThinkingLevel,
+					previousAutoThinking,
+					previousAutoResolvedLevel,
+				);
+				this.#models.restoreServiceTiers(previousServiceTierByFamily);
+				if (modelRolledBack) {
+					this.#emit({ type: "model_changed" });
+				}
+				this.#todo.syncFromBranch();
+				this.#scheduledPrompts.reload();
+				this.#syncBranchRegistries();
+				this.#advisors.resetAllRuntimes();
+				this.#advisors.reattachRecorderFeeds();
+				this.#reconnectToAgent();
 				try {
-					if (!(await options.onCwdChange(previousSessionState.cwd, cwdChangeTarget))) {
-						rollbackFailure = "cwd rollback was rejected";
+					await this.#sessionSwitchReconciler?.();
+				} catch (reconcileError) {
+					logger.warn("Failed to reconcile session mode after switch rollback", {
+						targetSessionFile: sessionPath,
+						error: String(reconcileError),
+					});
+				}
+				if (cwdChangeTarget && error !== SESSION_CWD_CHANGE_REJECTED && options?.onCwdChange) {
+					let rollbackFailure: string | undefined;
+					try {
+						if (!(await options.onCwdChange(previousSessionState.cwd, cwdChangeTarget))) {
+							rollbackFailure = "cwd rollback was rejected";
+						}
+					} catch (rollbackError) {
+						rollbackFailure = `cwd rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
 					}
-				} catch (rollbackError) {
-					rollbackFailure = `cwd rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
+					if (rollbackFailure) {
+						this.beginDispose();
+						// The session fails closed and the process lives on: give up every claim on the outgoing session
+						// (the one the rollback restored above, wherever a switch started since holds it), so another
+						// process can claim the session now, not only once this one is torn down.
+						this.sessionManager.giveUpSessionClaim(previousSessionState.sessionId);
+						this.#bash.finishSessionTransition(bashTransition, false);
+						logger.warn("Failed to restore cwd after session switch", { cwd: previousSessionState.cwd });
+						const original = error instanceof Error ? error.message : String(error);
+						throw new Error(`${original} (${rollbackFailure}; the process may remain in ${cwdChangeTarget})`);
+					}
 				}
-				if (rollbackFailure) {
-					this.beginDispose();
-					// The session fails closed and the process lives on: give up every claim on the outgoing session
-					// (the one the rollback restored above, wherever a switch started since holds it), so another
-					// process can claim the session now, not only once this one is torn down.
-					this.sessionManager.giveUpSessionClaim(previousSessionState.sessionId);
-					this.#bash.finishSessionTransition(bashTransition, false);
-					logger.warn("Failed to restore cwd after session switch", { cwd: previousSessionState.cwd });
-					const original = error instanceof Error ? error.message : String(error);
-					throw new Error(`${original} (${rollbackFailure}; the process may remain in ${cwdChangeTarget})`);
-				}
+				this.#bash.finishSessionTransition(bashTransition, false);
+				if (error === SESSION_CWD_CHANGE_REJECTED) return false;
+				throw error;
+			} finally {
+				generationSettled.resolve();
+				this.#sessionGenerationSettled = previousSessionGenerationSettled;
 			}
-			this.#bash.finishSessionTransition(bashTransition, false);
-			if (error === SESSION_CWD_CHANGE_REJECTED) return false;
-			throw error;
 		}
 	}
 
@@ -16709,6 +16787,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}> {
 		const queued = this.#enterSessionTransition(() => this.branch(entryId));
 		if (queued) return queued;
+		using _sessionIdentity = await this.enterSessionIdentityOperation();
 		using _transition = this.#beginSessionTransition();
 		const selectedEntry = this.sessionManager.getEntry(entryId);
 		if (!selectedEntry || !isTranscriptEntry(selectedEntry) || !isUserRequestEntry(selectedEntry)) {
@@ -16884,6 +16963,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
 		);
 		if (queued) return queued;
+		using _sessionIdentity = await this.enterSessionIdentityOperation();
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionFile;
 		if (!this.sessionManager.getSessionFile()) {

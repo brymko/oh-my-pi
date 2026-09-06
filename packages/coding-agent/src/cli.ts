@@ -176,6 +176,7 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
 	const { isolateDaemonForSmokeTest, smokeTestDaemon } = await import("./daemon/client");
+	const { smokeTestLiveAttach } = await import("./session/live-attach-smoke");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
 	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
 	const cleanupDaemon = await isolateDaemonForSmokeTest();
@@ -206,6 +207,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestMnemopiEmbedWorker();
 		await smokeTestMnemopiStoreWorker();
 		await smokeTestDaemon();
+		await smokeTestLiveAttach();
 		await smokeTestSubagentWorker();
 	} finally {
 		await cleanupDaemon();

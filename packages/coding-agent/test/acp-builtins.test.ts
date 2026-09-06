@@ -80,6 +80,9 @@ function createRuntime() {
 		async moveSession(newCwd: string) {
 			await fakeSessionManager.moveTo(newCwd);
 		},
+		async enterSessionIdentityOperation() {
+			return { [Symbol.dispose]() {} };
+		},
 		// Custom messages recorded by the session, e.g. a `/move` notice.
 		_sentMessages: [] as Array<{ customType?: string; content?: string; display?: boolean; details?: unknown }>,
 		async abort() {},

@@ -1911,6 +1911,7 @@ export class CommandController {
 
 	/** Save source settings before acquiring the gate for a complete relocation operation. */
 	async #withSessionMove(operation: () => Promise<boolean>): Promise<boolean> {
+		using _sessionIdentity = await this.ctx.session.enterSessionIdentityOperation();
 		try {
 			await this.ctx.settings.flush();
 		} catch (err) {
@@ -1924,14 +1925,7 @@ export class CommandController {
 	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */
 	async #relocateSession(resolvedPath: string): Promise<boolean> {
 		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
-
 		const previousState = this.ctx.sessionManager.captureState();
-		try {
-			await this.ctx.session.moveSession(resolvedPath);
-		} catch (err) {
-			this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
-			return false;
-		}
 		// A failed move applies the source cwd again after rolling the session file back. Only the last
 		// application's memory warning names where the session ends up, so it shows once they all settled.
 		let memoryWarning: string | undefined;
@@ -1944,6 +1938,16 @@ export class CommandController {
 				},
 			});
 		};
+		try {
+			await this.ctx.session.moveSession(resolvedPath);
+		} catch (err) {
+			if (path.resolve(this.ctx.sessionManager.getCwd()) !== path.resolve(previousState.cwd)) {
+				await this.#restoreAfterMoveFailure(previousState, applyCwdChange, err);
+			} else {
+				this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
+			}
+			return false;
+		}
 		try {
 			let applied = false;
 			try {
