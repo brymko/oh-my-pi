@@ -45,6 +45,7 @@ import {
 	type RolesAction,
 	type RolesRow,
 	rolesRowKey,
+	SESSION_ROLES_HINT,
 	type StripState,
 } from "./model-hub-state";
 import { closeAction, pickerAction } from "./select-sheet";
@@ -167,12 +168,9 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 							"enter",
 							{ primary: true },
 						)
-				: pickerAction(
-						"stripApply",
-						strip.kind === "thinking" ? "Apply" : strip.kind === "scope" ? "Save to scope" : "Assign / clear",
-						"enter",
-						{ primary: true },
-					);
+				: pickerAction("stripApply", strip.kind === "thinking" ? "Apply" : "Assign / clear", "enter", {
+						primary: true,
+					});
 		return [apply, closeAction(strip.kind === "thinking" ? "Keep" : "Cancel")];
 	}
 	const entry = hub.activeEntry();
@@ -305,11 +303,10 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 	} else {
 		const info = hub.source.getRoleInfo(strip.role ?? "");
 		label = [
-			{ s: "muted", t: strip.kind === "thinking" ? "Thinking for " : "Save " },
+			{ s: "muted", t: "Thinking for " },
 			{ s: "strong", t: (info.tag ?? strip.role ?? "").toLowerCase() },
 			{ s: "muted", t: " · " },
 			{ s: "mono", t: strip.item.id },
-			...(strip.kind === "scope" ? [{ s: "muted", t: " to" }] : []),
 		];
 	}
 	return {
@@ -518,13 +515,14 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 			const info = hub.source.getRoleInfo(assigning.role);
 			const verb =
 				assigning.kind === "role"
-					? "Assigning"
+					? "Assigning session role"
 					: assigning.index === null
 						? "Adding fallback for"
 						: "Replacing fallback of";
 			return [{ t: `${verb} ` }, { s: "strong", t: info.tag ?? info.name ?? assigning.role }];
 		}
 		if (hub.configError && entry.kind !== "provider") return [{ s: "error", t: hub.configError }];
+		if (hub.editingSessionRole) return SESSION_ROLES_HINT;
 		if (entry.kind === "provider" && hub.isRefreshing(entry.providerId))
 			return `${entry.label} · refreshing model list…`;
 		const manageUrl = hub.manageUrl(entry);
@@ -535,16 +533,15 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 				{ s: "muted", t: `F6 manages access at ${manageUrl}` },
 			];
 		}
-		const presets = rolesView ? hub.presets() : undefined;
-		if (presets && presets.names.length > 0)
-			return [
-				{ s: "muted", t: "Preset " },
-				presets.active ? { s: "strong", t: presets.active } : { s: "muted", t: "custom" },
-				{ s: "muted", t: hub.scoped ? " · --models scope" : " · Cleared roles fall back to auto-selection" },
-			];
-		if (hub.scoped) return "--models scope";
-		if (rolesView) return "Cleared roles fall back to auto-selection";
-		return undefined;
+		if (!rolesView) return hub.scoped ? "--models scope" : undefined;
+		const hint = `${SESSION_ROLES_HINT} · ${hub.scoped ? "--models scope" : "Cleared roles fall back to auto-selection"}`;
+		const presets = hub.presets();
+		if (presets.names.length === 0) return hint;
+		return [
+			{ s: "muted", t: "Preset " },
+			presets.active ? { s: "strong", t: presets.active } : { s: "muted", t: "custom" },
+			{ s: "muted", t: ` · ${hint}` },
+		];
 	};
 	const base: TspPickerProps = {
 		title: "Models",

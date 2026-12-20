@@ -155,18 +155,18 @@ export const cfgModelRoleStorage = register({
 	ui: {
 		tab: "model",
 		group: "Prompt",
-		label: "Model Role Storage",
-		description: "Where model selector role assignments are saved",
+		label: "Setup Model Storage",
+		description: "Where the setup wizard saves the default model. In-session switches are never saved.",
 		options: [
 			{
 				value: "global",
 				label: "Global",
-				description: "Save role models in the active profile config (current behavior)",
+				description: "Save the setup wizard's default model in the active profile config",
 			},
 			{
 				value: "project",
 				label: "Per-project",
-				description: "Save project role models in .omp/config.yml; missing project roles use global defaults",
+				description: "Save the setup wizard's default model in .omp/config.yml",
 			},
 		],
 	},

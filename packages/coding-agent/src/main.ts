@@ -653,12 +653,12 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			throw error;
 		}
 		nextSession.setScopedModelsRefresher(async () => {
-			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
+			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSession.settings);
 		});
-		watchScopedModelSettings(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
+		watchScopedModelSettings(nextSession, args.parsedArgs, args.modelRegistry, nextSession.settings);
 		if ((args.parsedArgs.models ?? cfgEnabledModels.get(nextSettings)).length > 0) {
-			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
-			rebuildScopedModelsInBackground(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
+			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSession.settings);
+			rebuildScopedModelsInBackground(nextSession, args.parsedArgs, args.modelRegistry, nextSession.settings);
 		}
 		return { session: nextSession, setToolUIContext };
 	};
@@ -2560,7 +2560,7 @@ export async function runRootCommand(
 				session,
 				parsedArgs,
 				modelRegistry,
-				settingsInstance,
+				session.settings,
 			);
 			if (rebuilt) scopedModels = rebuilt;
 		}
@@ -2584,7 +2584,7 @@ export async function runRootCommand(
 				session.validateRetryFallbackChains();
 				// Discovered configured models join the scope once the tracked background refresh settles (#9220).
 				if (configuredScope.length > 0) {
-					rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, settingsInstance);
+					rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, session.settings);
 				}
 				void startBackgroundModelDiscovery?.();
 			};
@@ -2608,9 +2608,9 @@ export async function runRootCommand(
 			}
 		};
 		session.setScopedModelsRefresher(async () => {
-			await rebuildScopedModels(session, parsedArgs, modelRegistry, settingsInstance);
+			await rebuildScopedModels(session, parsedArgs, modelRegistry, session.settings);
 		});
-		watchScopedModelSettings(session, parsedArgs, modelRegistry, settingsInstance);
+		watchScopedModelSettings(session, parsedArgs, modelRegistry, session.settings);
 
 		if (modelFallbackMessage) {
 			notifs.push({ kind: "warn", message: modelFallbackMessage });

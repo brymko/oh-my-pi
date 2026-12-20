@@ -33,10 +33,8 @@ import {
 	CHAT_MODEL_ROLE_IDS,
 	ModelSearchIndex,
 	type ModelBrowserItem,
-	type ModelRoleLookup,
-	type ResolvedModelRoleValue,
+	type RoleAssignment,
 	type RoleAssignments,
-	scopedRolePool,
 } from "../../../modes/view-model/overlays/model-browser";
 import { type FrontierChart, frontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import type {
@@ -44,7 +42,6 @@ import type {
 	ModelHubOptions,
 	ModelHubRegistry,
 	ModelHubSource,
-	ModelRoleSelectionScope,
 	ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
@@ -85,24 +82,22 @@ export interface SidebarEntry {
 /** A chip of the footer strip. */
 export interface StripChip {
 	readonly label: string;
-	readonly action: "assign" | "unassign" | "fallback" | "fallbackModel" | "fallbackProvider" | "scope" | "thinking";
+	readonly action: "assign" | "unassign" | "fallback" | "fallbackModel" | "fallbackProvider" | "thinking";
 	readonly role?: string;
 	readonly thinkingLevel?: ConfiguredThinkingLevel;
-	readonly scope?: ModelRoleSelectionScope;
 }
 
 /** The footer strip: chips to pick from, or a name field. */
 export type StripState =
 	| {
-			kind: "role" | "scope" | "thinking";
+			kind: "role" | "thinking";
 			item: ModelBrowserItem;
 			chips: StripChip[];
 			index: number;
 			role?: string;
 			/** A thinking strip editing a fallback-chain entry instead of a role. */
 			fallbackIndex?: number;
-			scope?: ModelRoleSelectionScope;
-			/** Land back on the Roles view when a scope or thinking strip closes. */
+			/** Land back on the Roles view when the thinking strip closes. */
 			returnToRoles: boolean;
 			/** The thinking level already committed. */
 			initialThinkingLevel?: ConfiguredThinkingLevel;
@@ -174,6 +169,7 @@ export const MODEL_KIND_LABELS: Readonly<Record<"all" | ModelKind, string>> = {
 	video: "Video",
 };
 
+export const SESSION_ROLES_HINT = "Role changes apply to this session only";
 /** Accepted compaction-limit input, shown beside the field. */
 export const COMPACTION_INPUT_HINT = "400k base · f400k fixed · 80% · empty resets";
 /** Accepted role/preset names, shown beside the field. */
@@ -264,7 +260,7 @@ export class ModelHubState {
 	#strip: StripState | null = null;
 	#assignmentPending = false;
 	/** The role the last hub assign wrote and its row: a repeat Enter there must not toggle it off. */
-	#committed: { selector: string; role: string; scope: ModelRoleSelectionScope | undefined } | null = null;
+	#committed: { selector: string; role: string } | null = null;
 	#presetCursor: { name: string; revision: number } | undefined;
 	#disposed = false;
 
@@ -552,15 +548,17 @@ export class ModelHubState {
 		return [ThinkingLevel.Inherit, ThinkingLevel.Off, AUTO_THINKING, ...getSupportedEfforts(model)];
 	}
 
-	/** What `t` on a role row edits: the role's model in its persisted scope; undefined when inert. */
-	roleThinkingTarget(role: string): { item: ModelBrowserItem; scope?: ModelRoleSelectionScope } | undefined {
+	/** The effective session assignment whose thinking level `t` can edit. */
+	roleThinkingTarget(role: string): RoleAssignment | undefined {
 		const assignment = this.#roles[role];
-		if (!assignment) return undefined;
-		const origin = this.source.modelRoleStorage === "project" ? this.source.getModelRoleSource(role) : "default";
-		const scope = origin === "project" || origin === "global" ? origin : undefined;
-		const model = scope ? this.#roleForScope(role, scope).model : assignment.model;
-		if (!model || this.thinkingOptionsFor(model).length === 0) return undefined;
-		return { item: itemOf(model), scope };
+		return assignment?.model.reasoning ? assignment : undefined;
+	}
+
+	/** Fallback chips and chain effort edits are not session role changes. */
+	get editingSessionRole(): boolean {
+		const strip = this.#strip;
+		if (strip?.kind === "role") return strip.chips[strip.index]?.role !== undefined;
+		return strip?.kind === "thinking" && strip.fallbackIndex === undefined;
 	}
 
 	/** The model a Roles row resolves to, whose compaction point `k` edits. */
@@ -675,8 +673,6 @@ export class ModelHubState {
 						]
 					: [{ s: color, t: chip.label }];
 			}
-			case "scope":
-				return [{ s: chip.scope === "project" ? "accent" : "muted", t: chip.label }];
 			case "thinking": {
 				const level = chip.thinkingLevel === undefined ? "" : thinkingGlyph(chip.thinkingLevel, symbol);
 				return level ? [{ s: "accent", t: level }, { t: ` ${chip.label}` }] : [{ t: chip.label }];
@@ -1101,28 +1097,6 @@ export class ModelHubState {
 		});
 	}
 
-	#roleForScope(role: string, scope: ModelRoleSelectionScope): ResolvedModelRoleValue {
-		const value = scope === "project" ? this.source.getProjectModelRole(role) : this.source.getGlobalModelRole(role);
-		const allModels = this.scoped
-			? scopedRolePool(
-					this.#scopedModels.map(entry => entry.model),
-					this.registry,
-				)
-			: this.registry.getAll("all");
-		const lookup: ModelRoleLookup = {
-			getModelRole: other =>
-				scope === "project"
-					? (this.source.getProjectModelRole(other) ?? this.source.getGlobalModelRole(other))
-					: this.source.getGlobalModelRole(other),
-		};
-		return this.source.resolveRoleValue(value, allModels, lookup);
-	}
-
-	#thinkingLevelForScope(role: string, scope: ModelRoleSelectionScope): ConfiguredThinkingLevel {
-		const resolved = this.#roleForScope(role, scope);
-		return resolved.explicitThinkingLevel ? (resolved.thinkingLevel ?? ThinkingLevel.Inherit) : ThinkingLevel.Inherit;
-	}
-
 	/** Run `onSuccess` once a host write lands (a promise shows "Applying model…" meanwhile); `false` means refused. */
 	#finishAssignment(result: void | boolean | Promise<void | boolean>, onSuccess: () => void): void {
 		if (!(result instanceof Promise)) {
@@ -1146,31 +1120,16 @@ export class ModelHubState {
 		);
 	}
 
-	/** Persist `role → item` (keeping a still-supported thinking level), then offer its thinking levels. */
-	#assignRole(item: ModelBrowserItem, role: string, returnToRoles: boolean, scope?: ModelRoleSelectionScope): void {
-		if (this.source.modelRoleStorage === "project" && scope === undefined) {
-			this.#strip = {
-				kind: "scope",
-				item,
-				role,
-				chips: [
-					{ label: "project", action: "scope", scope: "project" },
-					{ label: "global", action: "scope", scope: "global" },
-				],
-				index: 0,
-				returnToRoles,
-			};
-			return;
-		}
+	/** Assign the session role, keeping a supported thinking level, then offer the model's levels. */
+	#assignRole(item: ModelBrowserItem, role: string, returnToRoles: boolean): void {
 		const current = this.#roles[role];
-		let level: ConfiguredThinkingLevel = ThinkingLevel.Inherit;
-		if (this.source.modelRoleStorage === "project" && scope !== undefined)
-			level = this.#thinkingLevelForScope(role, scope);
-		else if (current && !current.autoSelected) level = current.thinkingLevel;
 		const supported = this.thinkingOptionsFor(item.model);
-		if (!supported.includes(level)) level = ThinkingLevel.Inherit;
-		this.#finishAssignment(this.callbacks.onAssign(item.model, role, level, item.selector, scope), () => {
-			this.#committed = { selector: item.selector, role, scope };
+		const level =
+			current && !current.autoSelected && supported.includes(current.thinkingLevel)
+				? current.thinkingLevel
+				: ThinkingLevel.Inherit;
+		this.#finishAssignment(this.callbacks.onAssign(item.model, role, level, item.selector), () => {
+			this.#committed = { selector: item.selector, role };
 			this.#sync();
 			if (supported.length === 0) {
 				if (returnToRoles) {
@@ -1179,44 +1138,31 @@ export class ModelHubState {
 				}
 				return;
 			}
-			this.#openThinkingStrip(item, role, returnToRoles, scope, level);
+			this.#openThinkingStrip(item, role, returnToRoles, level, supported);
 		});
 	}
 
 	#unassignRole(role: string): void {
 		const assignment = this.#roles[role];
 		if (!assignment || assignment.autoSelected) return;
-		if (this.source.modelRoleStorage === "project") {
-			const origin = this.source.getModelRoleSource(role);
-			this.callbacks.onUnassign(role, origin === "default" ? undefined : origin);
-		} else this.callbacks.onUnassign(role);
+		this.callbacks.onUnassign(role);
 		this.#sync();
 	}
 
-	/** The roles `item` can fill (in each storage scope), then its fallback chains. */
+	/** The session roles `item` can fill, then its fallback chains. */
 	#openRoleStrip(item: ModelBrowserItem): void {
 		const chips: StripChip[] = [];
-		const scopedStorage = this.source.modelRoleStorage === "project";
-		const scopes: readonly ModelRoleSelectionScope[] = scopedStorage ? ["project", "global"] : ["global"];
 		for (const role of this.visibleRoleIds()) {
 			const info = this.source.getRoleInfo(role);
 			if (!info.accepts(item.model)) continue;
 			const assignment = this.#roles[role];
-			for (const scope of scopes) {
-				const model = scopedStorage
-					? this.#roleForScope(role, scope).model
-					: assignment && !assignment.autoSelected
-						? assignment.model
-						: undefined;
-				const here = !!model && model.provider === item.model.provider && model.id === item.model.id;
-				const roleLabel = (info.tag ?? info.name ?? role).toLowerCase();
-				chips.push({
-					label: scopedStorage ? `${scope} ${roleLabel}` : roleLabel,
-					role,
-					scope,
-					action: here ? "unassign" : "assign",
-				});
-			}
+			const model = assignment && !assignment.autoSelected ? assignment.model : undefined;
+			const here = model?.provider === item.model.provider && model.id === item.model.id;
+			chips.push({
+				label: (info.tag ?? info.name ?? role).toLowerCase(),
+				role,
+				action: here ? "unassign" : "assign",
+			});
 		}
 		// Fallback chains are consumed by chat-section roles, so `fallbacks:*`
 		// (keyed by a model or its whole provider) is only offered when any
@@ -1238,21 +1184,14 @@ export class ModelHubState {
 		item: ModelBrowserItem,
 		role: string,
 		returnToRoles: boolean,
-		scope?: ModelRoleSelectionScope,
-		committed?: ConfiguredThinkingLevel,
+		current: ConfiguredThinkingLevel,
+		options: readonly ConfiguredThinkingLevel[] = this.thinkingOptionsFor(item.model),
 	): void {
-		const options = this.thinkingOptionsFor(item.model);
-		const current =
-			committed ??
-			(this.source.modelRoleStorage === "project" && scope !== undefined
-				? this.#thinkingLevelForScope(role, scope)
-				: (this.#roles[role]?.thinkingLevel ?? ThinkingLevel.Inherit));
 		const at = options.indexOf(current);
 		this.#strip = {
 			kind: "thinking",
 			item,
 			role,
-			scope,
 			chips: thinkingChips(options),
 			index: at >= 0 ? at : 0,
 			returnToRoles,
@@ -1331,7 +1270,7 @@ export class ModelHubState {
 	#closeStrip(): void {
 		const strip = this.#strip;
 		this.#strip = null;
-		if ((strip?.kind === "scope" || strip?.kind === "thinking") && strip.returnToRoles) {
+		if (strip?.kind === "thinking" && strip.returnToRoles) {
 			this.#setActiveEntry("roles");
 			this.#focus = "list";
 		}
@@ -1347,22 +1286,14 @@ export class ModelHubState {
 			case "assign":
 				if (chip.role) {
 					this.#strip = null;
-					this.#assignRole(strip.item, chip.role, false, chip.scope);
+					this.#assignRole(strip.item, chip.role, false);
 				}
 				break;
 			case "unassign": {
 				const committed = this.#committed;
 				// A repeat Enter on the row just committed is not a toggle back.
-				const repeat =
-					committed !== null &&
-					committed.selector === strip.item.selector &&
-					committed.role === chip.role &&
-					committed.scope === chip.scope;
-				if (chip.role && !repeat) {
-					if (this.source.modelRoleStorage === "project") this.callbacks.onUnassign(chip.role, chip.scope);
-					else this.callbacks.onUnassign(chip.role);
-					this.#sync();
-				}
+				const repeat = committed?.selector === strip.item.selector && committed.role === chip.role;
+				if (chip.role && !repeat) this.#unassignRole(chip.role);
 				this.#closeStrip();
 				break;
 			}
@@ -1381,12 +1312,6 @@ export class ModelHubState {
 				this.#closeStrip();
 				this.#startAssignFallback(`${strip.item.model.provider}/*`, null);
 				break;
-			case "scope":
-				if (strip.role && chip.scope) {
-					this.#strip = null;
-					this.#assignRole(strip.item, strip.role, strip.returnToRoles, chip.scope);
-				}
-				break;
 			case "thinking": {
 				if (strip.role && chip.thinkingLevel !== undefined && strip.fallbackIndex !== undefined) {
 					this.#setFallbackThinking(strip.role, strip.fallbackIndex, chip.thinkingLevel);
@@ -1400,7 +1325,6 @@ export class ModelHubState {
 						strip.role,
 						chip.thinkingLevel,
 						strip.item.selector,
-						strip.scope,
 					);
 					this.#closeStrip();
 					this.#finishAssignment(result, () => this.#sync());
@@ -1907,7 +1831,7 @@ export class ModelHubState {
 			case "thinking":
 				if (role) {
 					const target = this.roleThinkingTarget(role);
-					if (target) this.#openThinkingStrip(target.item, role, true, target.scope);
+					if (target) this.#openThinkingStrip(itemOf(target.model), role, true, target.thinkingLevel);
 				} else if (row?.kind === "fallback") this.#openFallbackThinkingStrip(row);
 				return;
 		}

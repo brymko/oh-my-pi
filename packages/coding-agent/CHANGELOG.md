@@ -6,6 +6,7 @@
 
 - A `disabledExtensions` list in a project config or a `--config` file now adds to the global list instead of replacing it, so an extension disabled globally stays disabled there unless that layer lists it in `enabledExtensions`; `disabledExtensions: []` still clears it ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
 - SDK: `cfgDisabledExtensions` is now the read-only effective list; write `cfgDisabledExtensionList` instead ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
+- Assigning or clearing roles and changing thinking levels in `/model` (`/models`) now affect only the current session. Switching presets in `/modelpreset` or `/models` replaces all roles and applies the preset's thinking default for that session only. For lasting defaults, edit `modelRoles` in `config.yml`.
 
 ### Added
 

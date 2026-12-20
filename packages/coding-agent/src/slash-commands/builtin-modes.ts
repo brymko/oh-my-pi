@@ -19,7 +19,6 @@ import {
 	findActiveModelPreset,
 	formatModelPresetSwitch,
 	getModelPresetNames,
-	isCleanModelPresetSwitch,
 	isValidModelPresetName,
 	type ModelPresetSession,
 	modelPresetSavedMessage,
@@ -667,7 +666,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: subcommands({
 			list: "List saved presets",
 			save: ["Save the current role models and thinking level", "<name>"],
-			switch: ["Apply a saved preset", "<name>"],
+			switch: ["Apply a saved preset to this session", "<name>"],
 			delete: ["Delete a saved preset", "<name>"],
 		}),
 		allowArgs: true,
@@ -849,9 +848,9 @@ async function runPresetsCommand(
 		const result = await applyModelPreset(settings, session, name);
 		return {
 			message: formatModelPresetSwitch(name, result),
-			failed: !isCleanModelPresetSwitch(result),
+			failed: result.kind !== "switched",
 			switched: result.kind === "switched",
-			changedConfig: result.kind === "switched" || result.kind === "failed",
+			changedConfig: result.kind === "switched",
 		};
 	}
 	const result = deleteModelPreset(settings, name);

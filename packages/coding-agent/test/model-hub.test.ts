@@ -195,8 +195,8 @@ function createHub(models: Model[] | (() => Model[]), options: HubOptions = {}) 
 }
 
 function assignment(onAssign: AssignMock, index = 0) {
-	const [model, role, thinking, selector, scope] = onAssign.mock.calls[index] ?? [];
-	return { model, role, thinking, selector, scope };
+	const [model, role, thinking, selector] = onAssign.mock.calls[index] ?? [];
+	return { model, role, thinking, selector };
 }
 
 describe("ModelHub", () => {
@@ -452,22 +452,23 @@ describe("ModelHub", () => {
 			expect(rowWith(hub, "SMOL")).toContain("auto");
 		});
 
-		test("thinking-only edits preserve the model and scope from the persisted role layer", () => {
+		test("thinking-only edits target the effective session model and level", () => {
 			const settings = Settings.isolated({ modelRoleStorage: "project" });
-			settings.setModelRole("default", "openai/gpt-5.5");
-			settings.overrideModelRoles({ default: "openai/gpt-5.6" });
+			settings.setModelRole("default", "openai/gpt-5.5:high");
+			settings.overrideModelRoles({ default: "openai/gpt-5.6:off" });
 			const { hub, onAssign } = createHub([GPT_55, GPT_56], { scoped: true, settings });
-			press(hub, UP, ENTER, "t", RIGHT, ENTER); // DEFAULT row: thinking inherit → off.
-			expect(assignment(onAssign)).toMatchObject({ model: GPT_55, role: "default", scope: "global" });
+			press(hub, UP, ENTER, "t", LEFT, ENTER); // DEFAULT row: off → inherit.
+			expect(onAssign).toHaveBeenCalledWith(GPT_56, "default", ThinkingLevel.Inherit, "openai/gpt-5.6");
 		});
 
-		test("x clears a configured role back to auto-selection", () => {
-			const settings = Settings.isolated({ modelRoles: { smol: "test/model-a" } });
-			// Emulate the controller: clearing deletes the persisted role.
-			const onUnassign = (role: string) => settings.setModelRole(role, undefined);
+		test("x clears a configured role back to auto-selection for this session only", () => {
+			const config = Settings.isolated({ modelRoles: { smol: "test/model-a" } });
+			const settings = config.forSession({});
+			const onUnassign = (role: string) => settings.overrideModelRolesWhole({ [role]: null });
 			const { hub } = createHub([MODEL_A], { scoped: true, settings, callbacks: { onUnassign } });
 			press(hub, UP, ENTER, DOWN, "x"); // Roles rows: default → smol, clear.
 			expect(settings.getModelRole("smol")).toBeUndefined();
+			expect(config.getModelRole("smol")).toBe("test/model-a");
 			// No auto candidate resolves for this synthetic model, so the row reads as unassigned.
 			expectText(rowWith(hub, "SMOL"), ["—"], ["model-a"]);
 		});
@@ -672,9 +673,9 @@ describe("ModelHub", () => {
 			for (const name in presets) {
 				cfgModelPresets.setEntry(settings, name, { modelRoles: { default: presets[name] } });
 			}
-			// Mirror the controller: applying a preset writes its roles; "beta" is refused and writes nothing.
+			// A refused preset leaves the session's roles unchanged.
 			const onSwitchPreset = vi.fn((name: string) => {
-				if (name !== "beta") settings.setModelRole("default", presets[name]);
+				if (name !== "beta") settings.overrideModelRoles({ default: presets[name]! });
 			});
 			const { hub } = createHub([MODEL_A, MODEL_B, MODEL_C], {
 				scoped: true,
@@ -711,7 +712,7 @@ describe("ModelHub", () => {
 			press(hub, ENTER, ENTER); // sidebar → model list → strip
 			expectText(footer(hub), ["default", "retry-fallback"], ["project default", "global default"]);
 			press(hub, ENTER); // assign to default (first chip)
-			expect(onAssign.mock.calls).toEqual([[GPT_55, "default", ThinkingLevel.Inherit, "openai/gpt-5.5", "global"]]);
+			expect(onAssign.mock.calls).toEqual([[GPT_55, "default", ThinkingLevel.Inherit, "openai/gpt-5.5"]]);
 		});
 
 		// After assigning the first chip, the thinking strip follows the model's real ladder: no invented
@@ -761,7 +762,7 @@ describe("ModelHub", () => {
 			const { hub } = createHub([GPT_55], { scoped: true, callbacks: { onAssign } });
 			press(hub, ENTER, ENTER, ENTER);
 			expect(screen(hub)).toContain("Applying model");
-			press(hub, ENTER); // A repeated Enter while persistence is pending is ignored.
+			press(hub, ENTER); // A repeated Enter while the switch is pending is ignored.
 			expect(onAssign).toHaveBeenCalledTimes(1);
 			pending.resolve(accepted);
 			await pending.promise;
@@ -785,41 +786,31 @@ describe("ModelHub", () => {
 			expect(onAssign).toHaveBeenCalledTimes(2);
 		});
 
-		// Project-storage strip chips in order; claude-haiku auto-selects smol.
-		const SCOPED_CHIPS = [
-			["default", "project"],
-			["default", "global"],
-			["smol", "project"],
-			["smol", "global"],
-		] as const;
-
-		test("project storage exposes project and global role chips, including auto-selected roles", () => {
-			// Nothing is stored, so every chip assigns.
+		test("project storage still offers one session chip per role, including auto-selected roles", () => {
 			const settings = Settings.isolated({ modelRoleStorage: "project" });
-			for (const [index, [role, scope]] of SCOPED_CHIPS.slice(0, 3).entries()) {
+			for (const [index, role] of ["default", "smol"].entries()) {
 				const { hub, onAssign, onUnassign } = createHub([HAIKU], { scoped: true, settings });
 				expect(screen(hub)).toContain("○ smol");
 				press(hub, ENTER, ENTER);
-				expectText(footer(hub), ["project default", "global default"]);
+				expectText(screen(hub), ["this session only"], ["project default", "global default"]);
 				press(hub, ...Array<string>(index).fill(DOWN), ENTER);
-				expect(assignment(onAssign)).toMatchObject({ role, scope });
+				expect(assignment(onAssign)).toMatchObject({ role });
 				expect(onUnassign).not.toHaveBeenCalled();
 			}
 		});
 
-		test("shadowed global assignments unassign from the global chip", () => {
+		test("a model shadowed by the session default offers assignment, not clear", () => {
 			const settings = Settings.isolated({ modelRoleStorage: "project" });
 			settings.setModelRole("default", "test/a-global-role-model");
-			settings.setProjectModelRole("default", "test/z-project-role-model");
-			const models = [makeModel("test", "a-global-role-model"), makeModel("test", "z-project-role-model")];
+			settings.overrideModelRoles({ default: "test/z-session-role-model" });
+			const models = [makeModel("test", "a-global-role-model"), makeModel("test", "z-session-role-model")];
 			const { hub, onAssign, onUnassign } = createHub(models, { scoped: true, settings });
-			// List focus, effective project model → shadowed global model, strip: project → global default.
-			press(hub, "\t", DOWN, ENTER, DOWN, ENTER);
-			expect(onUnassign).toHaveBeenCalledWith("default", "global");
-			expect(onAssign).not.toHaveBeenCalled();
+			press(hub, "\t", DOWN, ENTER, ENTER); // session default → shadowed model → default
+			expect(assignment(onAssign)).toMatchObject({ role: "default", selector: "test/a-global-role-model" });
+			expect(onUnassign).not.toHaveBeenCalled();
 		});
 
-		test("overlay tombstones do not hide stored scoped default assignments", async () => {
+		test("overlay tombstones hide stored assignments from the role strip", async () => {
 			await using root = await TempDir.create("omp-model-hub-");
 			const roles = "modelRoles:\n  default: test/claude-haiku-4.5\n  smol: test/claude-haiku-4.5\n";
 			await Bun.write(root.join("agent", "config.yml"), `modelRoleStorage: project\n${roles}`);
@@ -830,45 +821,42 @@ describe("ModelHub", () => {
 			expect(settings.getModelRole("default")).toBeUndefined();
 			expect(settings.getGlobalModelRole("default")).toBe("test/claude-haiku-4.5");
 			expect(settings.getProjectModelRole("default")).toBe("test/claude-haiku-4.5");
-			for (const [index, [role, scope]] of SCOPED_CHIPS.entries()) {
+			for (const [index, role] of ["default", "smol"].entries()) {
 				const { hub, onAssign, onUnassign } = createHub([HAIKU], { scoped: true, settings });
 				expect(screen(hub)).toContain("○ smol");
 				press(hub, ENTER, ENTER, ...Array<string>(index).fill(DOWN), ENTER);
-				expect(onUnassign).toHaveBeenCalledWith(role, scope);
-				expect(onAssign).not.toHaveBeenCalled();
+				expect(assignment(onAssign)).toMatchObject({ role });
+				expect(onUnassign).not.toHaveBeenCalled();
 			}
 		});
 
-		/** gpt-5.5 configured via global smol (:low plus an unavailable fallback); both defaults point at @smol. */
-		function aliasHub(projectSmol?: string) {
+		/** The session can override the smol model and level that default inherits via @smol. */
+		function aliasHub(sessionSmol?: string) {
 			const settings = Settings.isolated({ modelRoleStorage: "project" });
 			settings.setModelRole("smol", "openai/gpt-5.5:low,missing/unavailable:high");
 			settings.setModelRole("default", "@smol");
-			if (projectSmol) settings.setProjectModelRole("smol", `openai/gpt-5.5:${projectSmol}`);
-			settings.setProjectModelRole("default", "@smol");
+			if (sessionSmol) settings.overrideModelRoles({ smol: `openai/gpt-5.5:${sessionSmol}` });
 			return createHub([GPT_55, GPT_56], { scoped: true, settings });
 		}
 
-		test("global assignments preserve thinking from the global role instead of the project override", () => {
+		test("assigning a model preserves the effective thinking level of a session alias", () => {
 			const { hub, onAssign } = aliasHub("high");
-			press(hub, "\t", DOWN, ENTER, DOWN, ENTER); // gpt-5.6 strip: project → global default
-			expect(assignment(onAssign)).toMatchObject({ thinking: ThinkingLevel.Low, scope: "global" });
+			press(hub, "\t", DOWN, ENTER, ENTER); // gpt-5.6 strip → default
+			expect(assignment(onAssign)).toMatchObject({ thinking: ThinkingLevel.High, selector: "openai/gpt-5.6" });
 			press(hub, ENTER); // Confirm the already committed thinking level.
 			expect(onAssign).toHaveBeenCalledTimes(1);
 		});
 
-		test("project-scope alias falls back to the global role when the project role is absent", () => {
-			// Assignment thinking comes from the global smol fallback (:low), not built-in priority defaults.
+		test("an alias without a session override uses the configured model and thinking level", () => {
 			const assign = aliasHub();
-			press(assign.hub, "\t", DOWN, ENTER, ENTER); // gpt-5.6 strip → "project default"
+			press(assign.hub, "\t", DOWN, ENTER, ENTER); // gpt-5.6 strip → default
 			expect(assign.onAssign).toHaveBeenCalledTimes(1);
-			const expected = { role: "default", thinking: ThinkingLevel.Low, scope: "project" };
-			expect(assignment(assign.onAssign)).toMatchObject(expected);
+			expect(assignment(assign.onAssign)).toMatchObject({ role: "default", thinking: ThinkingLevel.Low });
 
-			// On gpt-5.5 the project default chip is "assigned here": @smol falls back to global smol.
+			// On gpt-5.5 the default chip is assigned here through @smol.
 			const classify = aliasHub();
 			press(classify.hub, "\t", ENTER, ENTER);
-			expect(classify.onUnassign).toHaveBeenCalledWith("default", "project");
+			expect(classify.onUnassign).toHaveBeenCalledWith("default");
 			expect(classify.onAssign).not.toHaveBeenCalled();
 		});
 

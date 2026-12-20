@@ -391,9 +391,9 @@ providers:
            maxTokens: 32000
 ```
 
-Run `omp models spark` to verify discovery. Then run `omp setup` and choose the model in the default-model step, or open `/model` in a session and assign it to the `default` role.
+Run `omp models spark` to verify discovery. To try the model for this session only, open `/model` and assign it to the `default` role.
 
-To preconfigure the default without the picker, add the selector to `~/.omp/agent/config.yml`:
+For a lasting default, choose the model in `omp setup` or edit `modelRoles` in `~/.omp/agent/config.yml`:
 
 ```yaml
 modelRoles:

@@ -4,12 +4,7 @@ import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-res
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { describeModelCompactionPoint } from "../session/model-compaction-threshold";
-import {
-	cfgCycleOrder,
-	cfgDisabledProviders,
-	cfgModelProviderOrder,
-	cfgModelRoleStorage,
-} from "../config/model-settings";
+import { cfgCycleOrder, cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgTiers } from "../session/settings";
 import type { ModelHubSource } from "./view-model/overlays/model-hub";
 
@@ -58,19 +53,13 @@ export function createModelBrowserSource(
 		get fallbackChains() {
 			return cfgRetryFallbackChains.get(settings);
 		},
-		get modelRoleStorage() {
-			return cfgModelRoleStorage.get(settings);
-		},
 		get cycleOrder() {
 			return cfgCycleOrder.get(settings);
 		},
 		getModelRole: role => settings.getModelRole(role),
-		getProjectModelRole: role => settings.getProjectModelRole(role),
-		getGlobalModelRole: role => settings.getGlobalModelRole(role),
-		getModelRoleSource: role => settings.getModelRoleSource(role),
 		getRoleInfo: role => getRoleInfo(role, settings),
 		defaultRoleChain: role => rolePriorityDefaults(role),
-		resolveRoleValue: (value, models, roleLookup) => resolveModelRoleValue(value, models, { settings, roleLookup }),
+		resolveRoleValue: (value, models) => resolveModelRoleValue(value, models, { settings }),
 		getModelPresets: () => ({ names: getModelPresetNames(settings), active: findActiveModelPreset(settings) }),
 		compactionPointFor: model => describeModelCompactionPoint(settings, model),
 	};

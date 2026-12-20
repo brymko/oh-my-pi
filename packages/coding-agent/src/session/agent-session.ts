@@ -160,12 +160,14 @@ import type { SessionAccountPoolScope } from "../config/account-pools";
 import { shouldEnableAppendOnlyContext } from "../config/append-only-context-mode";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { roleModelCandidates } from "../config/model-presets";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
 	resolveCliModel,
+	resolveModelRoleValue,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
 	withUpstreamPinOf,
@@ -292,6 +294,7 @@ import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
 import {
 	AUTO_THINKING,
+	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
 	shouldDisableReasoning,
 	toReasoningEffort,
@@ -1264,6 +1267,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackChainValidationDeferred = false;
 
 	readonly #models: ModelControls;
+	readonly #launchModel: Model | undefined;
 	readonly #tools: SessionTools;
 	readonly #prewalk: PrewalkCoordinator;
 
@@ -2647,7 +2651,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				break;
 			}
 		}
-		this.settings = config.settings;
+		this.settings = config.settings.forSession(this.sessionManager);
+		this.#launchModel = this.agent.state.model;
 		this.#restoreSamplingOverrides();
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
@@ -14419,11 +14424,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#freshProviderSessionId = undefined;
 			this.#clearInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
+			const resetModels = this.settings.resetSessionModels();
+			if (resetModels && this.scopedModelsFromSettings) await this.refreshScopedModels();
+			const { model, thinkingLevel } = this.#freshModelSelection();
+			const changeModel = model && !routedModelsAreEqual(model, this.model);
+			if (changeModel) await this.#setModelWithProviderSessionReset(model);
+			if (resetModels || changeModel) this.#models.restoreThinkingLevel(thinkingLevel);
 			await this.#prewalk.resetForNewSession(this.#agentKind === "main" && cfgPrewalkEnabled.get(this.settings));
-			// Re-apply the configured selector so the new session does not inherit
-			// the previous session's auto-classified effort: auto stays auto but
-			// restarts at the provisional level; a pinned level re-resolves to itself.
-			this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
+			// Restart auto at its provisional level, not the previous turn's classification.
+			if (this.autoResolvedThinkingLevel() !== undefined) this.#models.restoreThinkingLevel(AUTO_THINKING);
 			// Drop the frozen system-prompt/tool snapshot and synced message bytes
 			// (mirrors freshSession()/resetSessionContext()): without this the first
 			// post-/new turns keep sending the previous session's StablePrefix, and
@@ -14686,6 +14695,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// =========================================================================
 	// Model Management
 	// =========================================================================
+
+	/** A conversation without a recorded selection starts from config, not the outgoing model. */
+	#freshModelSelection(): { model: Model | undefined; thinkingLevel: ConfiguredThinkingLevel | undefined } {
+		const configured = this.settings.getModelRole("default");
+		const role = configured
+			? resolveModelRoleValue(configured, roleModelCandidates(this), {
+					settings: this.settings,
+					matchPreferences: getModelMatchPreferences(this.settings),
+				})
+			: undefined;
+		const model = role?.model ?? this.#launchModel;
+		return {
+			model,
+			thinkingLevel: newSessionThinkingLevel(
+				model,
+				role?.explicitThinkingLevel ? role.thinkingLevel : undefined,
+				parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
+			),
+		};
+	}
 
 	/**
 	 * Set model directly.
@@ -16393,6 +16422,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let previousSessionClaim: SessionClaimHandle | undefined;
 		let claimTaken = false;
 		let uiTeardown: SessionUiTeardown | undefined;
+		let restoreSessionModels: (() => void) | undefined;
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
@@ -16426,6 +16456,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			if (switchingToDifferentSession) {
+				restoreSessionModels = this.settings.resetSessionModels();
+				if (restoreSessionModels && this.scopedModelsFromSettings) await this.refreshScopedModels();
 				this.#freshProviderSessionId = undefined;
 				this.#adoptInheritedProviderPromptCacheKey();
 				// The outgoing session's parent-derived family candidate is scoped
@@ -16442,7 +16474,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				sessionContext.models,
 				this.sessionManager.getLastModelChangeRole(),
 			);
-			let targetModel = explicitModel;
+			const fresh =
+				switchingToDifferentSession && !explicitModel && !options?.keepModel && targetModelStrings.length === 0
+					? this.#freshModelSelection()
+					: undefined;
+			let targetModel = explicitModel ?? fresh?.model;
 			let modelFallbackWarning: string | undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
 				targetModel = await this.#resolveSessionModel(targetModelStrings);
@@ -16562,7 +16598,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? restoredConfigured === AUTO_THINKING
 						? AUTO_THINKING
 						: (sessionContext.thinkingLevel as ThinkingLevel | undefined)
-					: defaultThinkingLevel;
+					: (fresh?.thinkingLevel ?? defaultThinkingLevel);
 			this.#models.restoreThinkingLevel(restoredThinkingLevel);
 			this.#models.restoreServiceTiers(
 				hasServiceTierEntry ? (sessionContext.serviceTier ?? {}) : configuredServiceTierByFamily,
@@ -16640,6 +16676,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
 				}
 				this.sessionManager.restoreState(previousSessionState);
+				restoreSessionModels?.();
+				if (restoreSessionModels && this.scopedModelsFromSettings) await this.refreshScopedModels();
 				uiTeardown?.rollback();
 				this.#secrets.restore(previousObfuscator);
 				this.#restoreSamplingOverrides();

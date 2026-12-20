@@ -6,11 +6,7 @@ import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 export interface ModelHubSource extends ModelBrowserSource {
 	readonly disabledProviders: readonly string[];
 	readonly fallbackChains: Record<string, string[]>;
-	readonly modelRoleStorage: "global" | "project";
 	readonly cycleOrder: readonly string[];
-	getProjectModelRole(role: string): string | undefined;
-	getGlobalModelRole(role: string): string | undefined;
-	getModelRoleSource(role: string): "global" | "project" | "default";
 	/** Saved model presets (in switch order) and the one the current role setup matches; absent hosts have none. */
 	getModelPresets?(): { names: readonly string[]; active: string | undefined };
 }
@@ -42,19 +38,16 @@ export interface ScopedModelItem {
 	thinkingLevel?: string;
 }
 
-export type ModelRoleSelectionScope = "global" | "project";
-
 export interface ModelHubCallbacks {
-	/** Persist a role assignment. */
+	/** Assign a model and thinking level for this session only. */
 	onAssign: (
 		model: Model,
 		role: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
 		selector: string,
-		scope?: ModelRoleSelectionScope,
 	) => void | boolean | Promise<void | boolean>;
-	/** Clear a configured role back to auto-selection. */
-	onUnassign: (role: string, scope?: ModelRoleSelectionScope) => void;
+	/** Return a role to auto-selection for this session only. */
+	onUnassign: (role: string) => void;
 	/** Persist a `retry.fallbackChains` entry — keyed by a role, `provider/model-id`, or `provider/*`; an empty chain clears the key. */
 	onFallbackChainChange?: (role: string, chain: string[]) => void;
 	/** Locked provider activation: forward to the /login flow. */
@@ -70,8 +63,8 @@ export interface ModelHubCallbacks {
 	/** Save the current role assignments and default thinking level as a named model preset. */
 	onSavePreset?: (name: string) => void;
 	/**
-	 * Apply a saved model preset (ctrl+←/→ or p/⇧P in the Roles view) and report
-	 * the outcome itself. A switch that writes nothing (a refused preset) still
+	 * Apply a saved model preset to this session (ctrl+←/→ or p/⇧P in the Roles
+	 * view) and report the outcome. A refused preset still
 	 * advances the hub's preset cursor, so the next press moves past it.
 	 */
 	onSwitchPreset?: (name: string) => void | Promise<void>;

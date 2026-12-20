@@ -22,6 +22,7 @@ import {
 	type ModelHubState,
 	NAME_INPUT_HINT,
 	ROLE_TABS,
+	SESSION_ROLES_HINT,
 	type SidebarEntry,
 	type StripState,
 } from "../../overlays/pickers/model-hub-state";
@@ -108,19 +109,20 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 			);
 		}
 		return cut(
-			`${theme.style("accent", " Assigning ")}${label}${theme.style("accent", ` — ${enter} assigns, ${cancel} cancels`)}`,
+			`${theme.style("accent", " Assigning ")}${label}${theme.style("accent", ` for this session — ${enter} assigns, ${cancel} cancels`)}`,
 		);
 	}
 	const entry = hub.activeEntry();
 	const scoped = hub.scoped ? " · --models scope" : "";
 	if (hub.configError && entry.kind !== "provider") return cut(theme.style("error", ` ${hub.configError}`));
+	if (hub.editingSessionRole) return cut(theme.style("muted", ` ${SESSION_ROLES_HINT}`));
 	let text: string;
 	switch (entry.kind) {
 		case "recent":
 			text = `Recently used models${scoped}`;
 			break;
 		case "roles":
-			text = "Model roles — f adds a retry fallback, cleared roles fall back to auto-selection";
+			text = `${SESSION_ROLES_HINT} · f adds a retry fallback, cleared roles fall back to auto-selection`;
 			break;
 		case "provider":
 			text = entry.locked
@@ -346,7 +348,6 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		}
 		const choose = keyLabels(theme, ["left", "right"]);
 		if (strip.kind === "role") return `${choose} choose · ${enter} assign/clear · ${cancel} cancel`;
-		if (strip.kind === "scope") return `${choose} save scope · ${enter} choose · ${cancel} cancel`;
 		return `${choose} thinking level · ${enter} apply · ${cancel} keep`;
 	}
 	const assigning = hub.assigning;

@@ -59,6 +59,8 @@ import {
 // Registers every setting before any instance is read (definitions live next to their domains).
 import "./all-settings";
 import { cfgDisabledProviders, cfgModelRoles, cfgModelRoleStorage } from "./model-settings";
+import { cfgDefaultThinkingLevel } from "../session/settings";
+import { cfgTaskAgentModelOverrides } from "../task/settings";
 import { cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
 
@@ -356,6 +358,7 @@ export interface SettingsMirrorState {
 	readonly project: RawSettings;
 	readonly configOverlay: RawSettings;
 	readonly overrides: RawSettings;
+	readonly untrustedRuntimeModelRoles: readonly string[];
 	readonly derived: boolean;
 	readonly projectShellPathSource: string | undefined;
 	readonly overlayShellPathSource: string | undefined;
@@ -372,7 +375,7 @@ export type SettingsMirrorWrite =
 	| { readonly op: "setModelRole"; readonly role: string; readonly modelId: string | undefined }
 	| { readonly op: "setProjectModelRole"; readonly role: string; readonly modelId: string }
 	| { readonly op: "clearProjectModelRole"; readonly role: string }
-	| { readonly op: "overrideModelRoles"; readonly roles: ReadOnlyDict<string> }
+	| { readonly op: "overrideModelRoles"; readonly roles: ReadOnlyDict<string | null> }
 	| {
 			readonly op: "overrideModelRolesWhole";
 			readonly roles: ReadOnlyDict<string | null>;
@@ -859,8 +862,9 @@ export class Settings {
 	#changeListeners: (Set<SettingChangeListener> | undefined)[] = [];
 	/** Forwarders of every change into live {@link overlay} children. */
 	#childForwarders = new Set<SettingChangeListener>();
-	/** Instance this overlay reads through to ({@link overlay}); overlays never persist or write back. */
+	/** Instance this overlay reads through to. Session views also write configuration through to it. */
 	#parent: Settings | undefined;
+	#sessionOwner?: WeakRef<object>;
 	/** A subagent-derived view inherits its parent's grant authority; host-created overlays do not. */
 	#derived = false;
 	/** Parent {@link revision} `#merged` was last built from; any other parent revision re-merges. */
@@ -1067,6 +1071,44 @@ export class Settings {
 	}
 
 	/**
+	 * The SDK, interactive host and session tools share one live view per conversation owner.
+	 * Only session model choices live here; ordinary edits still go to the original settings.
+	 */
+	forSession(owner: object): Settings {
+		// A subagent already has its own overlay, with authority delegated to its parent.
+		if (this.#derived) return this;
+		if (this.#sessionOwner?.deref() === owner) return this;
+		const view = (this.#sessionParent ?? this).overlay();
+		view.#sessionOwner = new WeakRef(owner);
+		return view;
+	}
+
+	get #sessionParent(): Settings | undefined {
+		return this.#sessionOwner ? this.#parent : undefined;
+	}
+
+	/** Drop only the conversation's selections, returning an undo for a failed session switch. */
+	resetSessionModels(): (() => void) | undefined {
+		if (!this.#sessionParent || Object.keys(this.#overrides).length === 0) return;
+		const overrides = this.#overrides;
+		const untrusted = this.#untrustedRuntimeModelRoles;
+		this.#replaceSessionModels({}, new Set());
+		return () => this.#replaceSessionModels(overrides, untrusted);
+	}
+
+	#replaceSessionModels(overrides: RawSettings, untrusted: Set<string>): void {
+		const roles = cfgModelRoles.get(this);
+		const thinking = cfgDefaultThinkingLevel.get(this);
+		const task = cfgTaskAgentModelOverrides.get(this);
+		this.#overrides = overrides;
+		this.#untrustedRuntimeModelRoles = untrusted;
+		this.#rebuildMerged();
+		this.#fireIfChanged(cfgModelRoles, roles);
+		this.#fireIfChanged(cfgDefaultThinkingLevel, thinking);
+		this.#fireIfChanged(cfgTaskAgentModelOverrides, task);
+	}
+
+	/**
 	 * Child view: reads fall through to this instance live (a later edit here reaches the
 	 * child and its listeners), while overrides and later writes stay local and non-persistent.
 	 * Use `derived: true` for subagent-injected settings, which must not grant models.
@@ -1206,6 +1248,7 @@ export class Settings {
 			project: structuredClone(this.#project),
 			configOverlay: structuredClone(this.#configOverlay),
 			overrides: structuredClone(this.#overrides),
+			untrustedRuntimeModelRoles: [...this.#untrustedRuntimeModelRoles],
 			derived: this.#derived,
 			projectShellPathSource: this.#projectShellPathSource,
 			overlayShellPathSource: this.#overlayShellPathSource,
@@ -1231,6 +1274,7 @@ export class Settings {
 		this.#project = structuredClone(state.project);
 		this.#configOverlay = structuredClone(state.configOverlay);
 		this.#overrides = structuredClone(state.overrides);
+		this.#untrustedRuntimeModelRoles = new Set(state.untrustedRuntimeModelRoles);
 		this.#derived = state.derived;
 		this.#projectShellPathSource = state.projectShellPathSource;
 		this.#overlayShellPathSource = state.overlayShellPathSource;
@@ -1283,6 +1327,9 @@ export class Settings {
 	 * here, so `cfg://` session writes check it before removing record entries. `null` counts as unset.
 	 */
 	underlyingValue(setting: AnySetting): unknown {
+		if (this.#sessionParent && getByPath(this.#overrides, setting.segments) === undefined) {
+			return this.#sessionParent.underlyingValue(setting);
+		}
 		const layers = this.#mergeOwnLayers({ ...this.#ownLayers(), overrides: {} });
 		return configuredValue(this.#mergeOverParent(layers), setting, this.#cwd);
 	}
@@ -1350,6 +1397,15 @@ export class Settings {
 	 * @throws Error when the value does not fit the definition's type or fails its `items`/`validate` check.
 	 */
 	writeValue(setting: AnySetting, value: unknown, layer: "global" | "override"): void {
+		if (
+			this.#sessionParent &&
+			(layer === "global" ||
+				(setting !== cfgModelRoles &&
+					setting !== cfgDefaultThinkingLevel &&
+					setting !== cfgTaskAgentModelOverrides))
+		) {
+			return this.#sessionParent.writeValue(setting, value, layer);
+		}
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "writeValue", id: setting.id, value, layer });
 		setting.assertWritable(value);
 		if (layer === "override" && setting === cfgModelRoles) {
@@ -1377,6 +1433,7 @@ export class Settings {
 	 * the default — supply the value.
 	 */
 	unsetGlobalValue(setting: AnySetting): void {
+		if (this.#sessionParent) return this.#sessionParent.unsetGlobalValue(setting);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "unsetGlobalValue", id: setting.id });
 		const current = getByPath(this.#global, setting.segments);
 		if (current === undefined && !this.#softPins.has(setting)) return;
@@ -1397,6 +1454,7 @@ export class Settings {
 	 * @throws Error when `setting` is not a record or the entry fails the definition's `validate` check.
 	 */
 	writeEntry(setting: AnySetting, key: string, value: unknown): void {
+		if (this.#sessionParent) return this.#sessionParent.writeEntry(setting, key, value);
 		if (setting.type !== "record") throw new Error(`Setting ${setting.id} is not a record`);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "writeEntry", id: setting.id, key, value });
 		if (value !== undefined) setting.assertWritable({ [key]: value });
@@ -1427,6 +1485,7 @@ export class Settings {
 	 * @throws Error when `setting` is not a list or the resulting list fails its `items`/`validate` check.
 	 */
 	writeMember(setting: AnySetting, item: string, { member }: { member: boolean }): void {
+		if (this.#sessionParent) return this.#sessionParent.writeMember(setting, item, { member });
 		if (setting.type !== "array") throw new Error(`Setting ${setting.id} is not a list`);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "writeMember", id: setting.id, item, member });
 		const list = getByPath(this.#global, setting.segments);
@@ -1465,6 +1524,7 @@ export class Settings {
 	 * override/clear ends it.
 	 */
 	pinDefaultValue(setting: AnySetting): void {
+		if (this.#sessionParent) return this.#sessionParent.pinDefaultValue(setting);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "pinDefaultValue", id: setting.id });
 		const value = setting.default;
 		if (value === undefined || this.isConfigured(setting)) return;
@@ -1491,6 +1551,9 @@ export class Settings {
 
 	/** Registry plumbing behind `Setting.clearOverride`: drops the runtime override of `setting`. */
 	clearOverrideValue(setting: AnySetting): void {
+		if (this.#sessionParent && getByPath(this.#overrides, setting.segments) === undefined) {
+			return this.#sessionParent.clearOverrideValue(setting);
+		}
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearOverrideValue", id: setting.id });
 		if (setting === cfgModelRoles) {
 			this.#savedRuntimeModelRoleOverrides.clear();
@@ -1574,6 +1637,7 @@ export class Settings {
 	 * call. Stopped by {@link stopWatching} / {@link cancelPendingSaves}.
 	 */
 	startWatching(): void {
+		if (this.#sessionParent) return this.#sessionParent.startWatching();
 		if (this.#watchingFiles || !this.#persist || this.#savesCancelled || globalInstance !== this) return;
 		this.#watchingFiles = true;
 		this.#syncConfigPolls();
@@ -1581,6 +1645,7 @@ export class Settings {
 
 	/** Stop config-file watching started by {@link startWatching}; idempotent. */
 	stopWatching(): void {
+		if (this.#sessionParent) return this.#sessionParent.stopWatching();
 		this.#watchingFiles = false;
 		clearTimeout(this.#watchReloadTimer);
 		this.#watchReloadTimer = undefined;
@@ -1652,6 +1717,7 @@ export class Settings {
 	 * Call before exit to ensure all changes are persisted.
 	 */
 	async flush(): Promise<void> {
+		if (this.#sessionParent) return this.#sessionParent.flush();
 		if (this.#mirror) return this.#forwardRefresh(this.#mirror, { op: "flush" });
 		if (this.#saveTimer) {
 			clearTimeout(this.#saveTimer);
@@ -1683,6 +1749,7 @@ export class Settings {
 	 * @throws Error when a configured value fails its definition's `validate` check.
 	 */
 	async cloneForCwd(cwd: string): Promise<Settings> {
+		if (this.#sessionParent) return this.#sessionParent.cloneForCwd(cwd);
 		if (this.#mirror) return this.#mirror.cloneForCwd(cwd);
 		let cloned: Settings;
 		if (this.#parent) {
@@ -1737,6 +1804,7 @@ export class Settings {
 	 * `validate` check; the previous layers stay in effect.
 	 */
 	async reloadFromDisk(options?: { includeParents?: boolean }): Promise<void> {
+		if (this.#sessionParent) return this.#sessionParent.reloadFromDisk(options);
 		if (this.#mirror) {
 			return this.#forwardRefresh(this.#mirror, {
 				op: "reloadFromDisk",
@@ -1930,6 +1998,7 @@ export class Settings {
 	 * `validate` check; the instance then stays on its previous scope.
 	 */
 	async reloadForCwd(cwd: string): Promise<void> {
+		if (this.#sessionParent) return this.#sessionParent.reloadForCwd(cwd);
 		if (this.#mirror) return this.#forwardRefresh(this.#mirror, { op: "reloadForCwd", cwd });
 		const normalized = path.normalize(cwd);
 		for (let active = this.#activeReload; active; active = this.#activeReload) {
@@ -1986,7 +2055,7 @@ export class Settings {
 	}
 
 	getCwd(): string {
-		return this.#cwd;
+		return this.#sessionParent?.getCwd() ?? this.#cwd;
 	}
 
 	getAgentDir(): string {
@@ -1995,6 +2064,7 @@ export class Settings {
 
 	/** Resolved absolute paths of the config overlays supplied to this instance. */
 	getConfigFiles(): readonly string[] {
+		if (this.#sessionParent) return this.#sessionParent.getConfigFiles();
 		return [...this.#configFiles];
 	}
 
@@ -2028,6 +2098,7 @@ export class Settings {
 	 * A read-only root can have local writes; those are not part of its disk snapshot.
 	 */
 	getPersistedGlobalSettings(): RawSettings | undefined {
+		if (this.#sessionParent) return this.#sessionParent.getPersistedGlobalSettings();
 		const loaded = this.#loadedGlobalSettings;
 		return loaded === undefined ? undefined : structuredClone(loaded === true ? this.#global : loaded);
 	}
@@ -2219,6 +2290,10 @@ export class Settings {
 	 * stale skip in place.
 	 */
 	setModelRole(role: ModelRole | string, modelId: string | undefined): void {
+		if (this.#sessionParent) {
+			this.#sessionParent.setModelRole(role, modelId);
+			return this.#updateRuntimeModelRoleOverride(role, undefined);
+		}
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setModelRole", role, modelId });
 		const prev = cfgModelRoles.get(this);
 		// Re-setting the persisted role (or clearing an absent one) stages no config.yml rewrite;
@@ -2258,6 +2333,7 @@ export class Settings {
 	 * surviving capture implies no external supersession occurred.
 	 */
 	isProjectModelRoleRuntimeOverrideActive(role: ModelRole | string): boolean {
+		if (this.#sessionParent) return this.#sessionParent.isProjectModelRoleRuntimeOverrideActive(role);
 		if (cfgModelRoleStorage.get(this) !== "project") return false;
 		if (!this.#savedRuntimeModelRoleOverrides.has(role)) return false;
 		return !!this.getProjectModelRole(role);
@@ -2266,6 +2342,10 @@ export class Settings {
 	 * Set a model role in the current project's settings layer.
 	 */
 	setProjectModelRole(role: ModelRole | string, modelId: string): void {
+		if (this.#sessionParent) {
+			this.#sessionParent.setProjectModelRole(role, modelId);
+			return this.#updateRuntimeModelRoleOverride(role, undefined);
+		}
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setProjectModelRole", role, modelId });
 		this.#setProjectModelRoleValue(role, modelId);
 		this.#captureRuntimeModelRoleOverride(role);
@@ -2275,52 +2355,14 @@ export class Settings {
 	 * Clear a model role from the current project's settings layer.
 	 */
 	clearProjectModelRole(role: ModelRole | string): void {
+		if (this.#sessionParent) {
+			this.#sessionParent.clearProjectModelRole(role);
+			return this.#updateRuntimeModelRoleOverride(role, undefined);
+		}
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearProjectModelRole", role });
 		this.#setProjectModelRoleValue(role, null);
 		this.#captureRuntimeModelRoleOverride(role);
 		this.#updateRuntimeModelRoleOverride(role, undefined);
-	}
-
-	/** Replace roles in the configured storage layer and synchronize runtime overrides. */
-	replaceModelRoles(modelRoles: ReadOnlyDict<string>): void {
-		const project = cfgModelRoleStorage.get(this) === "project";
-		const roles = new Set([...Object.keys(this.getModelRoles()), ...Object.keys(modelRoles)]);
-		for (const role of roles) {
-			const value = Object.hasOwn(modelRoles, role) ? modelRoles[role] : undefined;
-			if (project) {
-				if (value !== undefined) this.setProjectModelRole(role, value);
-				else if (this.getProjectModelRole(role) || this.getModelRoleProvenance(role) === "runtime") {
-					this.clearProjectModelRole(role);
-				}
-			} else if (
-				value !== undefined ||
-				this.getGlobalModelRole(role) !== undefined ||
-				this.getModelRoleProvenance(role) === "runtime"
-			) {
-				this.setModelRole(role, value);
-			}
-		}
-	}
-
-	/**
-	 * Detached in-memory copy with {@link replaceModelRoles} applied: same layer precedence, no saves,
-	 * no notifications. Read its roles and their provenance; never write through it.
-	 */
-	previewModelRoles(modelRoles: ReadOnlyDict<string>): Settings {
-		const preview = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir }, { projection: true });
-		preview.#parent = this.#parent;
-		// The role mutators replace their layer's modelRoles map instead of editing it in place.
-		preview.#global = { ...this.#global };
-		preview.#project = { ...this.#project };
-		preview.#configOverlay = this.#configOverlay;
-		preview.#configPath = this.#configPath;
-		preview.#overlayShellPathSource = this.#overlayShellPathSource;
-		preview.#writableOverlaySources = this.#writableOverlaySources;
-		preview.#overrides = { ...this.#overrides };
-		preview.#savedRuntimeModelRoleOverrides = new Map(this.#savedRuntimeModelRoleOverrides);
-		preview.#remerge();
-		preview.replaceModelRoles(modelRoles);
-		return preview;
 	}
 
 	/**
@@ -2423,14 +2465,12 @@ export class Settings {
 		return normalized;
 	}
 
-	/*
-	 * Override model roles (helper for modelRoles record).
-	 */
-	overrideModelRoles(roles: ReadOnlyDict<string>): void {
+	/** Override individual roles at runtime. A null selection hides a configured role. */
+	overrideModelRoles(roles: ReadOnlyDict<string | null>): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "overrideModelRoles", roles: { ...roles } });
 		const next = this.#runtimeModelRoleOverridesForEdit();
 		for (const [role, modelId] of Object.entries(roles)) {
-			if (modelId) {
+			if (modelId || modelId === null) {
 				next[role] = modelId;
 				this.#savedRuntimeModelRoleOverrides.delete(role);
 				this.#untrustedRuntimeModelRoles.delete(role);
@@ -4537,6 +4577,7 @@ export class Settings {
 	/** Rebuilds the merged view from the own layers over the parent's current view. */
 	#remerge(): void {
 		this.#revision++;
+		if (this.#sessionParent) this.#cwd = this.#sessionParent.getCwd();
 		if (this.#parent) this.#syncedParentRevision = this.#parent.revision;
 		this.#merged = this.#mergeOverParent(this.#mergeOwnLayers(this.#ownLayers()));
 	}

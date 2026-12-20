@@ -22,10 +22,8 @@ import type { AdvisorConfigScope } from "../../advisor/advisor-config-types";
 import { showGitOverlay } from "../../cli/git-tui";
 import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
-	acquireModelRoleMutation,
 	applyModelPreset,
 	formatModelPresetSwitch,
-	isCleanModelPresetSwitch,
 	modelPresetSavedMessage,
 	roleModelCandidates,
 	saveModelPreset,
@@ -106,7 +104,7 @@ import {
 	selectReportableAccounts,
 } from "../../slash-commands/helpers/usage-accounts";
 import { loadDailyActivity } from "../../stats/activity-client";
-import { AUTO_THINKING, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking/levels";
+import { parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ToolSession } from "../../tools";
 import { AskTool } from "../../tools/ask";
@@ -127,7 +125,6 @@ import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { type AgentRef, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import { listLiveToolRecords, liveToolRecordFromSession } from "../../extensibility/inventory/live-tool-session";
 import { createExtensionDashboardRuntime } from "../components/extensions/dashboard-runtime";
-import { type ModelRoleSelectionScope } from "../view-model/overlays/model-hub";
 import { createModelBrowserSource } from "../model-browser-source";
 import { formatSessionContinuationNotice } from "../persistence-failure";
 import { type ResetUsageAccount } from "../view-model/overlays/reset-usage-selector";
@@ -195,7 +192,7 @@ import {
 
 import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
-import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../config/model-settings";
+import { cfgCycleOrder, cfgDisabledProviders } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
 import { cfgTreeFilterMode } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
@@ -321,17 +318,6 @@ export class SelectorController {
 	 * loading) and the request is handled. A menu another overlay covers is
 	 * raised over it with its state intact.
 	 */
-	/** Apply a model pick's thinking selection (`auto`, or a concrete level other than inherit) and refresh the chrome. */
-	#applyPickedThinking(isAuto: boolean, concreteThinking: ThinkingLevel | undefined): void {
-		if (isAuto) {
-			this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
-		} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
-			this.ctx.session.setThinkingLevel(concreteThinking);
-		}
-		this.ctx.statusLine.refresh();
-		this.ctx.updateEditorBorderColor();
-	}
-
 	#focusOpenMenu(kind: MenuKind): boolean {
 		const open = this.#openMenus.get(kind);
 		if (!open) return false;
@@ -351,14 +337,6 @@ export class SelectorController {
 
 	#releaseMenu(kind: MenuKind, menu: OpenMenu): void {
 		if (this.#openMenus.get(kind) === menu) this.#openMenus.delete(kind);
-	}
-
-	/**
-	 * Serialize default-role mutations with `/modelpreset switch`, which holds the
-	 * same shared tail in `config/model-presets.ts` for its whole apply.
-	 */
-	async #acquireDefaultRoleMutation(): Promise<() => void> {
-		return acquireModelRoleMutation();
 	}
 
 	async #refreshOAuthProviderAuthState(): Promise<void> {
@@ -833,9 +811,7 @@ export class SelectorController {
 	}
 
 	/**
-	 * Open a model selector. A focused subagent always gets the session-only
-	 * picker: the hub assigns persistent roles, which configure the main session
-	 * and future spawns rather than the agent being viewed.
+	 * A focused subagent gets the compact picker: hub roles belong to the main session.
 	 */
 	showModelSelector(options?: { temporaryOnly?: boolean }): void {
 		if (options?.temporaryOnly || this.ctx.focusedAgentId) {
@@ -1094,155 +1070,58 @@ export class SelectorController {
 			menu.handle?.close();
 		};
 		let hub: ModelHubState | undefined;
+		const { session } = this.ctx;
+		const sessionId = session.sessionId;
+		const changeRole = async (
+			role: string,
+			assignment?: { model: Model; selector: string; thinkingLevel?: ConfiguredThinkingLevel },
+		): Promise<boolean> => {
+			using _identity = await session.enterSessionIdentityOperation("delivery");
+			if (session.sessionId !== sessionId) return false;
+			const roleInfo = getRoleInfo(role, session.settings);
+			const label = roleInfo?.tag ?? roleInfo?.name ?? role;
+			try {
+				const value = assignment ? formatModelSelectorValue(assignment.selector, assignment.thinkingLevel) : null;
+				if (role === "default") {
+					let model = assignment?.model;
+					let thinkingLevel = assignment?.thinkingLevel;
+					if (!assignment) {
+						// Clearing default returns the live model to the configured selection, if available.
+						const fallback = session.settings.overlayParent()?.getModelRole(role);
+						if (fallback) {
+							const resolved = resolveModelRoleValue(fallback, roleModelCandidates(session), {
+								settings: session.settings,
+							});
+							model = resolved.model;
+							thinkingLevel = resolved.explicitThinkingLevel
+								? resolved.thinkingLevel
+								: parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(session.settings));
+						}
+					}
+					const explicitThinkingLevel = thinkingLevel !== undefined && thinkingLevel !== ThinkingLevel.Inherit;
+					if (model && (assignment || !routedModelsAreEqual(session.model, model) || explicitThinkingLevel)) {
+						await session.applyRoleModel({ role, model, thinkingLevel, explicitThinkingLevel });
+					}
+				}
+				session.settings.overrideModelRoles({ [role]: value });
+				this.ctx.showStatus(
+					value ? `${label} model for this session: ${value}` : `${label} role cleared for this session`,
+				);
+				if (role === "default") {
+					this.ctx.statusLine.refresh();
+					this.ctx.updateEditorBorderColor();
+				}
+				return true;
+			} catch (error) {
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+				return false;
+			} finally {
+				hub?.refreshAfterExternalMutation();
+			}
+		};
 		const callbacks: ModelHubProps["callbacks"] = {
-			onAssign: async (model, role, thinkingLevel, selector, scope?: ModelRoleSelectionScope) => {
-				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
-				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
-				const targetScope = configuredStorage === "project" ? (scope ?? "project") : "global";
-				const selectorValue = selector ?? `${model.provider}/${model.id}`;
-				const scopeLabel =
-					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
-				const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}default` : "Default";
-				try {
-					if (role === "default") {
-						// `auto` on the default role configures the active session. Other roles
-						// persist an explicit `:auto` suffix and must not mutate the current model.
-						const isAuto = thinkingLevel === AUTO_THINKING;
-						const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
-						const effectiveProvenance = this.ctx.settings.getModelRoleProvenance("default");
-						const shadowedGlobal =
-							configuredStorage === "project" &&
-							targetScope === "global" &&
-							(effectiveProvenance === "project" ||
-								effectiveProvenance === "overlay" ||
-								(effectiveProvenance === "runtime" &&
-									this.ctx.settings.isProjectModelRoleRuntimeOverrideActive("default")));
-						const shadowedProject =
-							configuredStorage === "project" && targetScope === "project" && effectiveProvenance === "overlay";
-						if (shadowedGlobal) {
-							this.ctx.settings.setModelRole(
-								"default",
-								formatModelSelectorValue(selectorValue, concreteThinking),
-							);
-							if (isAuto) {
-								cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
-							}
-						} else if (shadowedProject) {
-							this.ctx.settings.setProjectModelRole(
-								"default",
-								formatModelSelectorValue(selectorValue, concreteThinking),
-							);
-							if (isAuto) {
-								cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
-							}
-						} else {
-							const { switched } = await this.ctx.session.setModel(model, role, {
-								selector,
-								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
-								persist: targetScope === "global",
-							});
-							if (!switched) return false;
-							if (targetScope === "project") {
-								this.ctx.settings.setProjectModelRole(
-									"default",
-									formatModelSelectorValue(selectorValue, concreteThinking),
-								);
-							}
-							this.#applyPickedThinking(isAuto, concreteThinking);
-						}
-						this.ctx.showStatus(`${defaultStatusLabel} model: ${selector ?? model.id}`);
-					} else {
-						// Other roles (smol, slow, custom): update settings, not the current model.
-						const modelRoleValue = formatModelSelectorValue(selectorValue, thinkingLevel);
-						if (targetScope === "project") {
-							this.ctx.settings.setProjectModelRole(role, modelRoleValue);
-						} else {
-							this.ctx.settings.setModelRole(role, modelRoleValue);
-						}
-						const roleInfo = getRoleInfo(role, settings);
-						this.ctx.showStatus(
-							`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id}`,
-						);
-					}
-					return true;
-				} catch (error) {
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-					return false;
-				} finally {
-					releaseDefaultMutation?.();
-					hub?.refreshAfterExternalMutation();
-				}
-			},
-			onUnassign: async (role, scope?: ModelRoleSelectionScope) => {
-				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
-				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
-				const targetScope = configuredStorage === "project" ? (scope ?? "project") : "global";
-				const scopeLabel =
-					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
-				try {
-					const previousEffectiveRoleValue =
-						role === "default" ? this.ctx.settings.getModelRole("default") : undefined;
-					if (targetScope === "project") {
-						this.ctx.settings.clearProjectModelRole(role);
-					} else {
-						this.ctx.settings.setModelRole(role, undefined);
-					}
-					const roleInfo = getRoleInfo(role, settings);
-					this.ctx.showStatus(
-						`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared — auto-selection applies`,
-					);
-					// Clearing either persisted scope can also remove a captured
-					// runtime override. When that changes the effective default, or
-					// the live session runs a different model than it (an earlier
-					// in-session pick that a project role shadows), resolve the
-					// exposed persisted layer and switch the live session without
-					// writing it back to global settings. Overlay and runtime
-					// provenance remain authoritative and session-neutral.
-					if (role === "default") {
-						const fallbackRoleValue = this.ctx.settings.getModelRole("default");
-						const fallbackProvenance = this.ctx.settings.getModelRoleProvenance("default");
-						const exposesPersistedFallback = fallbackProvenance === "project" || fallbackProvenance === "global";
-						if (fallbackRoleValue && exposesPersistedFallback) {
-							const session = this.ctx.session;
-							const resolved = resolveModelRoleValue(fallbackRoleValue, roleModelCandidates(session), {
-								settings: this.ctx.settings,
-							});
-							const liveDiffers = !routedModelsAreEqual(session.model, resolved.model);
-							if (resolved.model && (fallbackRoleValue !== previousEffectiveRoleValue || liveDiffers)) {
-								const fallbackModel = resolved.model;
-								const isAuto = resolved.thinkingLevel === AUTO_THINKING;
-								let concreteThinking = concreteThinkingLevel(resolved.thinkingLevel);
-								let isAutoFromDefault = false;
-								if (!resolved.explicitThinkingLevel && !concreteThinking) {
-									const defaultLevel = parseConfiguredThinkingLevel(
-										cfgDefaultThinkingLevel.get(this.ctx.settings),
-									);
-									if (defaultLevel === AUTO_THINKING) {
-										isAutoFromDefault = true;
-									} else if (defaultLevel) {
-										concreteThinking = defaultLevel;
-									}
-								}
-								const effectiveIsAuto = isAuto || isAutoFromDefault;
-								const { switched } = await this.ctx.session.setModel(fallbackModel, "default", {
-									persist: false,
-									thinkingLevel: effectiveIsAuto
-										? ThinkingLevel.Inherit
-										: (concreteThinking ?? ThinkingLevel.Inherit),
-								});
-								if (!switched) return;
-								this.#applyPickedThinking(effectiveIsAuto, concreteThinking);
-								this.ctx.showStatus(`Default model: ${fallbackModel.provider}/${fallbackModel.id}`);
-							}
-						}
-					}
-				} catch (error) {
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				} finally {
-					releaseDefaultMutation?.();
-					hub?.refreshAfterExternalMutation();
-				}
-			},
+			onAssign: (model, role, thinkingLevel, selector) => changeRole(role, { model, thinkingLevel, selector }),
+			onUnassign: role => changeRole(role),
 			onFallbackChainChange: (role, chain) => {
 				try {
 					cfgRetryFallbackChains.setEntry(this.ctx.settings, role, chain.length > 0 ? chain : undefined);
@@ -1327,9 +1206,10 @@ export class SelectorController {
 					if (result.kind === "switched") {
 						this.ctx.statusLine.refresh();
 						this.ctx.updateEditorBorderColor();
+						this.ctx.showStatus(message);
+					} else {
+						this.ctx.showWarning(message);
 					}
-					if (isCleanModelPresetSwitch(result)) this.ctx.showStatus(message);
-					else this.ctx.showWarning(message);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 				} finally {

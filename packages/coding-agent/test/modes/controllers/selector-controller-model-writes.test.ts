@@ -75,7 +75,7 @@ describe("SelectorController model selector writes", () => {
 			session: live,
 			viewSession: live,
 			focusedAgentId: undefined,
-			settings,
+			settings: live.settings,
 			shell: {
 				native: () => false,
 				focus: (node: UiNode | null) => focused.set(node),
@@ -122,7 +122,7 @@ describe("SelectorController model selector writes", () => {
 
 	const modelChanges = () => session!.sessionManager.getBranch().filter(entry => entry.type === "model_change");
 
-	/** The global settings instance (the hub's status text reads it) over a project config of `project`. */
+	/** Global settings over a project config of `project`. */
 	async function projectSettings(project?: Record<string, unknown>, configFiles?: string[]): Promise<Settings> {
 		if (project) await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify(project));
 		return Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path(), configFiles });
@@ -249,19 +249,34 @@ describe("SelectorController model selector writes", () => {
 		expect(saved).toEqual({ retry: { fallbackChains: { slow: ["user/slow-fallback"] } } });
 	});
 
-	// The session moved off the configured default earlier (an in-session pick); the hub shows the
-	// project default as assigned, so picking it sends unassign. A stale settings-derived scope is ignored.
 	it.each([false, true])(
-		"switches the session to the project default when its already-assigned chip is picked (stale scope: %p)",
+		"assigns and clears a session default without overwriting project roles or effort (stale scope: %p)",
 		async staleScope => {
-			const settings = await projectSettings({ modelRoles: { default: "anthropic/claude-opus-4-5" } });
+			const project = {
+				modelRoleStorage: staleScope ? "global" : "project",
+				modelRoles: { default: "anthropic/claude-opus-4-5:high" },
+			};
+			const settings = await projectSettings(project);
 			const sonnet = model("claude-sonnet-4-5");
 			const { controller, showError } = start(
 				settings,
 				sonnet,
 				staleScope ? { scopedModels: [{ model: sonnet }], scopedModelsFromSettings: true } : undefined,
 			);
-			await openModelHub(controller).onUnassign("default");
+			const hub = openModelHub(controller);
+			await hub.onAssign(sonnet, "default", AUTO_THINKING, "anthropic/claude-sonnet-4-5");
+			expect(session?.settings.getModelRole("default")).toBe("anthropic/claude-sonnet-4-5:auto");
+			expect(session?.configuredThinkingLevel()).toBe(AUTO_THINKING);
+			await hub.onAssign(sonnet, "smol", Effort.Low, "anthropic/claude-sonnet-4-5");
+			expect(session?.settings.getModelRole("smol")).toBe("anthropic/claude-sonnet-4-5:low");
+			expect(settings.getModelRole("smol")).toBeUndefined();
+			expect(session?.configuredThinkingLevel()).toBe(AUTO_THINKING);
+			await hub.onUnassign("default");
+			await settings.flush();
+			expect(session?.settings.getModelRole("default")).toBeUndefined();
+			expect(session?.configuredThinkingLevel()).toBe(Effort.High);
+			expect(YAML.parse(await Bun.file(tempDir.join(".omp", "config.yml")).text())).toEqual(project);
+			expect(await Bun.file(tempDir.join("agent", "config.yml")).exists()).toBe(false);
 			expect(showError).not.toHaveBeenCalled();
 			expect(session?.model?.id).toBe("claude-opus-4-5");
 		},
